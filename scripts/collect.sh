@@ -113,7 +113,7 @@ stop_workers() {
 # jobHealth, through the web machine. web has min_machines_running = 0, so this
 # request is what starts it; allow for the cold start.
 job_health() {
-    local body='{"query":"{ jobHealth { kind ageMinutes expectedEveryMinutes } }"}'
+    local body='{"query":"{ jobHealth { kind ageMinutes expectedEveryMinutes lastRunFailed } }"}'
     for _ in $(seq 1 12); do
         if out=$(curl -sS -m 60 -H 'content-type: application/json' -d "$body" "$API_URL/graphql") &&
             echo "$out" | jq -e '.data.jobHealth' >/dev/null 2>&1; then
@@ -158,13 +158,15 @@ run() {
 
     # A kind passes if it SUCCEEDED during this run, or was not due (its last
     # success is younger than its interval — e.g. two runs in the same hour).
-    # Anything else was due, ran or should have, and did not succeed.
+    # Anything else was due, ran or should have, and did not succeed. A kind
+    # whose newest job FAILED fails whatever its last success's age.
     local health
     health=$(job_health)
     echo "$health" | jq -r --argjson run "$elapsed_min" '
         .data.jobHealth[]
         | [ .kind,
-            (if .ageMinutes == null then "never"
+            (if .lastRunFailed then "FAILED — newest job failed"
+             elif .ageMinutes == null then "never"
              elif .ageMinutes <= $run then "ok (this run)"
              elif .ageMinutes < .expectedEveryMinutes then "ok (not due)"
              else "FAILED — last success \(.ageMinutes)m ago" end) ]
@@ -173,7 +175,8 @@ run() {
     local failed
     failed=$(echo "$health" | jq -r --argjson run "$elapsed_min" '
         [.data.jobHealth[]
-         | select(.ageMinutes == null or (.ageMinutes > $run and .ageMinutes >= .expectedEveryMinutes))
+         | select(.lastRunFailed or .ageMinutes == null
+                  or (.ageMinutes > $run and .ageMinutes >= .expectedEveryMinutes))
          | .kind] | join(", ")')
     [ -z "$failed" ] || die "job(s) did not succeed: $failed — see: $FLY logs -a $APP"
     log "collection complete"

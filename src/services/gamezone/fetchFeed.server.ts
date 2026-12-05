@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { db } from '~/lib/db.server'
+import { HttpStatusError, isPermanentError } from '~/lib/jobErrors.server'
 import { logger } from '~/lib/logger.server'
 import { FEED_SCHEMAS, feedUrl, type FeedSource } from './feeds'
 
@@ -13,7 +14,8 @@ export type FeedFetchResult<T> =
     // Reached the feed but it did not match the expected shape. Callers must
     // leave existing rows alone — a malformed feed is not evidence of change.
     | { status: 'INVALID'; error: string; sha256: string }
-    | { status: 'FETCH_FAILED'; error: string }
+    // `permanent`: retrying within this run cannot help (see jobErrors).
+    | { status: 'FETCH_FAILED'; error: string; permanent: boolean }
 
 const sha = (s: string): string => createHash('sha256').update(s).digest('hex')
 
@@ -42,7 +44,7 @@ export async function fetchFeed<S extends FeedSource>(
             headers: { 'accept-encoding': 'gzip', accept: 'application/json' },
             signal: AbortSignal.timeout(30_000),
         })
-        if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`)
+        if (!res.ok) throw new HttpStatusError(res.status, `HTTP ${res.status} ${res.statusText}`)
         body = await res.text()
     } catch (err) {
         const error = err instanceof Error ? err.message : String(err)
@@ -50,7 +52,11 @@ export async function fetchFeed<S extends FeedSource>(
         await db.feedSnapshot.create({
             data: { source, sha256: '', status: 'FETCH_FAILED', error },
         })
-        return { status: 'FETCH_FAILED', error }
+        // The feeds are S3-backed: S3 answers 403, not 404, for a missing key, and
+        // a key is briefly missing while it is republished. So 403 is transient.
+        const permanent =
+            isPermanentError(err) && !(err instanceof HttpStatusError && err.status === 403)
+        return { status: 'FETCH_FAILED', error, permanent }
     }
 
     const sha256 = sha(body)

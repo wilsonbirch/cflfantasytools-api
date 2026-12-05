@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { db } from '~/lib/db.server'
+import { isPermanentError } from '~/lib/jobErrors.server'
+import { logger } from '~/lib/logger.server'
 import { fetchFeed } from '~/services/gamezone/fetchFeed.server'
 import { syncGameZone } from '~/services/gamezone/syncGameZone.server'
 
@@ -54,6 +56,14 @@ const stubFetch = (payloads: Record<string, unknown>) =>
 // Game Zone calls them squad 8, and Ottawa takes our id 2 while Game Zone calls
 // them squad 1 — so the two id spaces demonstrably cross. Seeding the other way
 // round would let a broken id-based join pass by coincidence.
+// Each named feed answers with that HTTP status; the rest serve their payload.
+const failFeeds = (statuses: Record<string, number>, payloads: Record<string, unknown> = {}) =>
+    vi.fn(async (url: string | URL | Request) => {
+        const key = String(url).match(/\/([a-z]+)\.json/)?.[1] ?? ''
+        if (statuses[key]) return new Response('', { status: statuses[key] })
+        return new Response(JSON.stringify(payloads[key] ?? []), { status: 200 })
+    }) as unknown as typeof fetch
+
 async function seedTeams() {
     await db.team.createMany({
         data: [
@@ -110,6 +120,16 @@ describe('fetchFeed', () => {
         }) as unknown as typeof fetch
         const r = await fetchFeed('squads', failing)
         expect(r.status).toBe('FETCH_FAILED')
+    })
+
+    it('classifies a 403 as transient: S3 answers 403 for a missing key', async () => {
+        const r = await fetchFeed('squads', failFeeds({ squads: 403 }))
+        expect(r).toMatchObject({ status: 'FETCH_FAILED', permanent: false })
+    })
+
+    it('classifies a 404 as permanent', async () => {
+        const r = await fetchFeed('squads', failFeeds({ squads: 404 }))
+        expect(r).toMatchObject({ status: 'FETCH_FAILED', permanent: true })
     })
 })
 
@@ -204,6 +224,40 @@ describe('syncGameZone', () => {
 
         expect(summary.skipped).toContain('players:INVALID')
         expect(await db.player.count()).toBe(before)
+    })
+
+    it('fails the job, retryably, when every feed fails', async () => {
+        vi.stubGlobal('fetch', failFeeds({ squads: 403, gameweeks: 403, players: 503 }))
+        const err = await syncGameZone(2026).catch((e: unknown) => e)
+        vi.unstubAllGlobals()
+
+        // A success that captured nothing would hide the loss of perishable data.
+        expect(err).toBeInstanceOf(Error)
+        expect((err as Error).message).toMatch(/every Game Zone feed failed/)
+        expect(isPermanentError(err)).toBe(false)
+    })
+
+    it('fails the job for good when every feed fails permanently', async () => {
+        vi.stubGlobal('fetch', failFeeds({ squads: 404, gameweeks: 404, players: 410 }))
+        const err = await syncGameZone(2026).catch((e: unknown) => e)
+        vi.unstubAllGlobals()
+        expect(isPermanentError(err)).toBe(true)
+    })
+
+    it('succeeds with a warning when only some feeds fail', async () => {
+        await seedTeams()
+        const warn = vi.spyOn(logger, 'warn')
+        vi.stubGlobal('fetch', failFeeds({ squads: 403, gameweeks: 500 }, { players: PLAYERS }))
+        const summary = await syncGameZone(2026)
+        vi.unstubAllGlobals()
+
+        expect(summary.players).toBe(1)
+        expect(summary.skipped).toEqual(['squads:FETCH_FAILED', 'gameweeks:FETCH_FAILED'])
+        expect(warn).toHaveBeenCalledWith(
+            'services/gamezone/syncGameZone',
+            expect.stringMatching(/some feeds failed — squads: HTTP 403.*gameweeks: HTTP 500/),
+        )
+        warn.mockRestore()
     })
 
     it('ingests a sparse feed where every optional field is absent', async () => {

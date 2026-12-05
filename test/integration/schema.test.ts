@@ -120,6 +120,28 @@ describe('jobHealth', () => {
         expect(r.data?.jobHealth.find((h) => h.kind === 'gamezone-sync')?.isStale).toBe(false)
     })
 
+    it('reports a kind whose newest job FAILED as failed, not fresh', async () => {
+        const { db } = await import('~/lib/db.server')
+        const ago = (min: number) => new Date(Date.now() - min * 60_000)
+        // epa-fit runs every 25h: on age alone this success reads "not due".
+        await db.job.create({
+            data: { kind: 'epa-fit', status: 'SUCCEEDED', finishedAt: ago(120) },
+        })
+        await db.job.create({ data: { kind: 'epa-fit', status: 'FAILED', finishedAt: ago(60) } })
+        // An older failure followed by a success is recovered.
+        await db.job.create({ data: { kind: 'pbp-parse', status: 'FAILED', finishedAt: ago(60) } })
+        await db.job.create({
+            data: { kind: 'pbp-parse', status: 'SUCCEEDED', finishedAt: ago(30) },
+        })
+
+        const r = await executeOperation<{
+            jobHealth: { kind: string; isStale: boolean; lastRunFailed: boolean }[]
+        }>({ query: '{ jobHealth { kind isStale lastRunFailed } }' })
+        const byKind = new Map(r.data?.jobHealth.map((h) => [h.kind, h]))
+        expect(byKind.get('epa-fit')).toMatchObject({ isStale: true, lastRunFailed: true })
+        expect(byKind.get('pbp-parse')).toMatchObject({ isStale: false, lastRunFailed: false })
+    })
+
     it('is readable without authentication', async () => {
         // Job names and timestamps only — being able to check "is capture still
         // running" without credentials is the point.

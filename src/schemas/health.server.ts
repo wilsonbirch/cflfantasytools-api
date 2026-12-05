@@ -6,6 +6,7 @@ const JobHealth = builder.objectRef<{
     lastSuccessAt: Date | null
     ageMs: number | null
     expectedEveryMs: number
+    lastRunFailed: boolean
     isStale: boolean
 }>('JobHealth')
 
@@ -23,7 +24,12 @@ builder.objectType(JobHealth, {
             resolve: (h) => (h.ageMs === null ? null : Math.round(h.ageMs / 60_000)),
         }),
         expectedEveryMinutes: t.int({ resolve: (h) => Math.round(h.expectedEveryMs / 60_000) }),
-        isStale: t.exposeBoolean('isStale'),
+        lastRunFailed: t.exposeBoolean('lastRunFailed', {
+            description: 'The newest finished job of this kind failed.',
+        }),
+        isStale: t.exposeBoolean('isStale', {
+            description: 'No success within twice the interval, or the newest run failed.',
+        }),
     }),
 })
 

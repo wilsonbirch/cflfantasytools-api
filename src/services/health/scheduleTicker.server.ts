@@ -35,7 +35,7 @@ export async function runScheduleTick(): Promise<void> {
         for (const h of (await jobStaleness()).filter((x) => x.isStale)) {
             logger.error(
                 fileName,
-                `STALE: ${h.kind} last succeeded ` +
+                `STALE: ${h.kind}${h.lastRunFailed ? ' newest run FAILED;' : ''} last succeeded ` +
                     (h.lastSuccessAt ? `${Math.round((h.ageMs ?? 0) / 60_000)}m ago` : 'never') +
                     ` (expected every ${Math.round(h.expectedEveryMs / 60_000)}m)`,
             )
