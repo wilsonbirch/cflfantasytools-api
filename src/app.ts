@@ -1,4 +1,5 @@
-import { createYoga } from 'graphql-yoga'
+import type { DocumentNode } from 'graphql'
+import { _createLRUCache, createYoga } from 'graphql-yoga'
 import { createServer } from 'node:http'
 import { createContext } from '~/context'
 import { handleDepthChartFile, matchDepthChartFile } from '~/routes/depthChartFiles.server'
@@ -6,11 +7,24 @@ import { handleHealth } from '~/routes/health.server'
 import { handleUnsubscribe, matchUnsubscribe } from '~/routes/unsubscribe.server'
 import { schema } from '~/schema'
 
+// GHSA-c3v6-8rgv-m77h: a parsed document can take ~500x its text in heap. The body cap
+// is 60x the largest client request (~1.5 KB); the parse cache is bounded by document text,
+// which holds every web and native document (~12 KB) and retains ~20 MB at worst.
+// shortcut: _createLRUCache is a yoga @internal export; if a yoga major drops it, typecheck fails here.
+export const yogaLimits = () => ({
+    maxRequestBodySize: 100_000,
+    parserAndValidationCache: {
+        documentCache: _createLRUCache<DocumentNode>({ maxSize: 32_768 }),
+        errorCache: _createLRUCache({ maxSize: 32_768 }),
+    },
+})
+
 export const yoga = createYoga({
     schema,
     context: createContext,
     graphiql: process.env.NODE_ENV !== 'production',
     landingPage: false,
+    ...yogaLimits(),
 })
 
 // Routes needing the raw body (webhooks) or that must stay dependency-free

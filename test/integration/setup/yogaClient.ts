@@ -9,6 +9,7 @@ async function getYoga(): Promise<YogaServerInstance<object, GraphQLContext>> {
         // wires builder.ts → db.server.
         const { schema } = await import('~/schema')
         const { createContext } = await import('~/context')
+        const { yogaLimits } = await import('~/app')
         _yoga = createYoga({
             schema,
             context: createContext,
@@ -16,6 +17,7 @@ async function getYoga(): Promise<YogaServerInstance<object, GraphQLContext>> {
             graphiql: false,
             // Surface real error messages in tests instead of "Unexpected error".
             maskedErrors: false,
+            ...yogaLimits(),
         })
     }
     return _yoga
