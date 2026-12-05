@@ -38,17 +38,32 @@ describe('GraphQL request limits', () => {
         expect(await ok.json()).toEqual({ data: { isUp: true } })
     })
 
+    it('aborts parsing a 2,000-field document and keeps serving', async () => {
+        const fields = Array.from({ length: 2_000 }, (_, i) => `a${i}: isUp`).join(' ')
+        const res = await post(`{ ${fields} }`)
+        const body = (await res.json()) as { data?: unknown; errors: { message: string }[] }
+        expect(body.data).toBeUndefined()
+        expect(body.errors[0]?.message).toMatch(/parsing aborted/i)
+
+        const ok = await post('{ isUp }')
+        expect(await ok.json()).toEqual({ data: { isUp: true } })
+    })
+
     it('bounds the parse cache across many distinct mid-size documents', async () => {
         const { schema } = await import('~/schema')
         const { yogaLimits } = await import('~/app')
         const limits = yogaLimits()
         const yoga = createYoga({ schema, logging: false, ...limits })
+        // ~11 KB each: long aliases stay under the token limit, so they parse and get cached.
+        const doc = (i: number) =>
+            `{ ${Array.from({ length: 300 }, (_, j) => `q${i}_${'x'.repeat(20)}${j}: __typename`).join(' ')} }`
         for (let i = 0; i < 40; i++) {
             const res = await yoga.fetch('http://x/graphql', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ query: '{a}'.repeat(3_000) + ` #${i}` }),
+                body: JSON.stringify({ query: doc(i) }),
             })
+            expect(res.status).toBe(200)
             await res.text()
         }
         const { documentCache } = limits.parserAndValidationCache

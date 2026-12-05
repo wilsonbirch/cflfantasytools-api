@@ -1,5 +1,5 @@
 import type { DocumentNode } from 'graphql'
-import { _createLRUCache, createYoga } from 'graphql-yoga'
+import { _createLRUCache, createYoga, type Plugin } from 'graphql-yoga'
 import { createServer } from 'node:http'
 import { createContext } from '~/context'
 import { handleDepthChartFile, matchDepthChartFile } from '~/routes/depthChartFiles.server'
@@ -10,9 +10,17 @@ import { schema } from '~/schema'
 // GHSA-c3v6-8rgv-m77h: a parsed document can take ~500x its text in heap. The body cap
 // is 60x the largest client request (~1.5 KB); the parse cache is bounded by document text,
 // which holds every web and native document (~12 KB) and retains ~20 MB at worst.
+// The token limit (largest client document: ~100 tokens) stops a valid document from
+// fanning out into thousands of aliased resolver calls.
 // shortcut: _createLRUCache is a yoga @internal export; if a yoga major drops it, typecheck fails here.
+const maxTokens: Plugin = {
+    onParse: ({ parseFn, setParseFn }) =>
+        setParseFn((source, options) => parseFn(source, { ...options, maxLexicalTokens: 1000 })),
+}
+
 export const yogaLimits = () => ({
     maxRequestBodySize: 100_000,
+    plugins: [maxTokens],
     parserAndValidationCache: {
         documentCache: _createLRUCache<DocumentNode>({ maxSize: 32_768 }),
         errorCache: _createLRUCache({ maxSize: 32_768 }),
