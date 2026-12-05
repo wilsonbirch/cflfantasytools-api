@@ -46,9 +46,11 @@ const PLAYERS = [
     },
 ]
 
-const stubFetch = (payloads: Record<string, unknown>) =>
+// A feed named in `statuses` answers with that HTTP status instead of its payload.
+const stubFetch = (payloads: Record<string, unknown>, statuses: Record<string, number> = {}) =>
     vi.fn(async (url: string | URL | Request) => {
         const key = String(url).match(/\/([a-z]+)\.json/)?.[1] ?? ''
+        if (statuses[key]) return new Response('', { status: statuses[key] })
         return new Response(JSON.stringify(payloads[key] ?? []), { status: 200 })
     }) as unknown as typeof fetch
 
@@ -56,14 +58,6 @@ const stubFetch = (payloads: Record<string, unknown>) =>
 // Game Zone calls them squad 8, and Ottawa takes our id 2 while Game Zone calls
 // them squad 1 — so the two id spaces demonstrably cross. Seeding the other way
 // round would let a broken id-based join pass by coincidence.
-// Each named feed answers with that HTTP status; the rest serve their payload.
-const failFeeds = (statuses: Record<string, number>, payloads: Record<string, unknown> = {}) =>
-    vi.fn(async (url: string | URL | Request) => {
-        const key = String(url).match(/\/([a-z]+)\.json/)?.[1] ?? ''
-        if (statuses[key]) return new Response('', { status: statuses[key] })
-        return new Response(JSON.stringify(payloads[key] ?? []), { status: 200 })
-    }) as unknown as typeof fetch
-
 async function seedTeams() {
     await db.team.createMany({
         data: [
@@ -123,12 +117,12 @@ describe('fetchFeed', () => {
     })
 
     it('classifies a 403 as transient: S3 answers 403 for a missing key', async () => {
-        const r = await fetchFeed('squads', failFeeds({ squads: 403 }))
+        const r = await fetchFeed('squads', stubFetch({}, { squads: 403 }))
         expect(r).toMatchObject({ status: 'FETCH_FAILED', permanent: false })
     })
 
     it('classifies a 404 as permanent', async () => {
-        const r = await fetchFeed('squads', failFeeds({ squads: 404 }))
+        const r = await fetchFeed('squads', stubFetch({}, { squads: 404 }))
         expect(r).toMatchObject({ status: 'FETCH_FAILED', permanent: true })
     })
 })
@@ -227,7 +221,7 @@ describe('syncGameZone', () => {
     })
 
     it('fails the job, retryably, when every feed fails', async () => {
-        vi.stubGlobal('fetch', failFeeds({ squads: 403, gameweeks: 403, players: 503 }))
+        vi.stubGlobal('fetch', stubFetch({}, { squads: 403, gameweeks: 403, players: 503 }))
         const err = await syncGameZone(2026).catch((e: unknown) => e)
         vi.unstubAllGlobals()
 
@@ -238,16 +232,29 @@ describe('syncGameZone', () => {
     })
 
     it('fails the job for good when every feed fails permanently', async () => {
-        vi.stubGlobal('fetch', failFeeds({ squads: 404, gameweeks: 404, players: 410 }))
+        vi.stubGlobal('fetch', stubFetch({}, { squads: 404, gameweeks: 404, players: 410 }))
         const err = await syncGameZone(2026).catch((e: unknown) => e)
         vi.unstubAllGlobals()
         expect(isPermanentError(err)).toBe(true)
     })
 
+    it('keeps an all-failed run retryable when one feed is merely malformed', async () => {
+        // INVALID is never classed permanent: an HTML error page or a truncated
+        // body can clear on a retry, so two 404s must not make the run final.
+        vi.stubGlobal(
+            'fetch',
+            stubFetch({ players: [{ bogus: true }] }, { squads: 404, gameweeks: 404 }),
+        )
+        const err = await syncGameZone(2026).catch((e: unknown) => e)
+        vi.unstubAllGlobals()
+        expect((err as Error).message).toMatch(/every Game Zone feed failed.*players: /)
+        expect(isPermanentError(err)).toBe(false)
+    })
+
     it('succeeds with a warning when only some feeds fail', async () => {
         await seedTeams()
         const warn = vi.spyOn(logger, 'warn')
-        vi.stubGlobal('fetch', failFeeds({ squads: 403, gameweeks: 500 }, { players: PLAYERS }))
+        vi.stubGlobal('fetch', stubFetch({ players: PLAYERS }, { squads: 403, gameweeks: 500 }))
         const summary = await syncGameZone(2026)
         vi.unstubAllGlobals()
 

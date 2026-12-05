@@ -52,8 +52,8 @@ export async function fetchFeed<S extends FeedSource>(
         await db.feedSnapshot.create({
             data: { source, sha256: '', status: 'FETCH_FAILED', error },
         })
-        // The feeds are S3-backed: S3 answers 403, not 404, for a missing key, and
-        // a key is briefly missing while it is republished. So 403 is transient.
+        // S3 answers 403 for a missing key, so a 403 cannot be told from a feed
+        // that is briefly or permanently gone; retry.
         const permanent =
             isPermanentError(err) && !(err instanceof HttpStatusError && err.status === 403)
         return { status: 'FETCH_FAILED', error, permanent }
