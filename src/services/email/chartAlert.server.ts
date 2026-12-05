@@ -7,14 +7,21 @@
 // of re-sending what already went. Each Resend request then carries an
 // idempotency key derived from the batchKey and the recipients in it, so even
 // a crash between "Resend accepted" and "rows updated" cannot double-send.
+//
+// A transient failure (5xx, 429, timeout) leaves the rows QUEUED with
+// attempts + 1, so the job's retry ladder resends them under the same key; a
+// 4xx, or MAX_SEND_ATTEMPTS transient failures, lands them FAILED for good.
 
 import { db } from '~/lib/db.server'
-import { isPermanentError } from '~/lib/jobErrors.server'
+import { HttpStatusError, isPermanentError } from '~/lib/jobErrors.server'
 import { logger } from '~/lib/logger.server'
 import { signUnsubscribeToken } from '~/lib/signedLinks.server'
 import { BATCH_SIZE, emailEnabled, sendBatch, type OutboundEmail } from './resend.server'
 
 const fileName = 'services/email/chartAlert'
+
+/** Matches the job loop's ladder (dao/job MAX_ATTEMPTS): one row attempt per job attempt. */
+export const MAX_SEND_ATTEMPTS = 5
 
 /** Public base for links in emails; the api serves /unsubscribe itself. */
 const publicUrl = (): string =>
@@ -24,9 +31,10 @@ export type ChartAlertSummary = {
     skipped: boolean
     queued: number
     sent: number
+    /** Transiently failed this run and left QUEUED for the job's retry. */
+    retrying: number
+    /** Rows FAILED for good under this batchKey, this run or an earlier one. */
     failed: number
-    /** Of `failed`, how many were in chunks Resend refused with a permanent 4xx. */
-    permanentFailed: number
 }
 
 export async function sendChartAlert(
@@ -38,7 +46,7 @@ export async function sendChartAlert(
 ): Promise<ChartAlertSummary> {
     if (!emailEnabled()) {
         logger.warn(fileName, 'RESEND_API_KEY/RESEND_FROM_EMAIL not set — alert skipped')
-        return { skipped: true, queued: 0, sent: 0, failed: 0, permanentFailed: 0 }
+        return { skipped: true, queued: 0, sent: 0, retrying: 0, failed: 0 }
     }
 
     const team = await db.team.findUniqueOrThrow({
@@ -51,17 +59,13 @@ export async function sendChartAlert(
     })
 
     const batchKey = `chart-alert:${teamId}:${scrapeRunId}`
-    // Resume-safe fan-out: only recipients without a row under this batchKey
-    // get one. A second run of the same job creates nothing new.
-    const existing = await db.emailDelivery.findMany({
-        where: { batchKey },
-        select: { toEmail: true },
-    })
-    const have = new Set(existing.map((e) => e.toEmail))
-    const fresh = subs.filter((s) => !have.has(s.Account.email))
-    if (fresh.length > 0) {
+    // Fan out once, on the first run. A retry must rebuild exactly the chunks
+    // (and so the idempotency keys) it tried before: a late subscriber's row
+    // joining a chunk would change its key, and Resend would send that chunk
+    // again even if it had accepted it the first time.
+    if ((await db.emailDelivery.count({ where: { batchKey } })) === 0 && subs.length > 0) {
         await db.emailDelivery.createMany({
-            data: fresh.map((s) => ({
+            data: subs.map((s) => ({
                 accountId: s.Account.id,
                 kind: 'chart-alert',
                 toEmail: s.Account.email,
@@ -70,11 +74,12 @@ export async function sendChartAlert(
         })
     }
 
-    const accountByEmail = new Map(subs.map((s) => [s.Account.email, s.Account]))
     const queued = await db.emailDelivery.findMany({
         where: { batchKey, status: 'QUEUED' },
         orderBy: { id: 'asc' },
-        select: { id: true, toEmail: true },
+        // The row's own account, not today's subscriber list, so a retried
+        // chunk's payload is identical to the first try's.
+        select: { id: true, toEmail: true, attempts: true, Account: { select: { uuid: true } } },
     })
 
     const what =
@@ -89,15 +94,14 @@ export async function sendChartAlert(
         skipped: false,
         queued: queued.length,
         sent: 0,
+        retrying: 0,
         failed: 0,
-        permanentFailed: 0,
     }
     for (let i = 0; i < queued.length; i += BATCH_SIZE) {
         const chunk = queued.slice(i, i + BATCH_SIZE)
         const emails: OutboundEmail[] = chunk.map((row) => {
-            const account = accountByEmail.get(row.toEmail)
-            const unsubscribe = account
-                ? `${publicUrl()}/unsubscribe?token=${signUnsubscribeToken(account.uuid, team.slug)}`
+            const unsubscribe = row.Account
+                ? `${publicUrl()}/unsubscribe?token=${signUnsubscribeToken(row.Account.uuid, team.slug)}`
                 : null
             return {
                 to: row.toEmail,
@@ -122,7 +126,9 @@ export async function sendChartAlert(
         const idempotencyKey = `${batchKey}:${chunk[0].id}-${chunk[chunk.length - 1].id}`
         try {
             const ids = await sendBatch(emails, idempotencyKey, fetchImpl)
-            await Promise.all(
+            // All or nothing: a chunk left half SENT would retry as a smaller
+            // chunk under a new key, and Resend would send the rest again.
+            await db.$transaction(
                 chunk.map((row, j) =>
                     db.emailDelivery.update({
                         where: { id: row.id },
@@ -133,19 +139,29 @@ export async function sendChartAlert(
             summary.sent += chunk.length
         } catch (err) {
             const error = err instanceof Error ? err.message : String(err)
+            // A chunk's rows share one attempt count: they are created and sent together.
+            const attempts = chunk[0].attempts + 1
+            // A 409 may be Resend's concurrent_idempotent_requests: the first
+            // request under this key is still running, so try again later.
+            const conflict = err instanceof HttpStatusError && err.status === 409
+            const giveUp = (isPermanentError(err) && !conflict) || attempts >= MAX_SEND_ATTEMPTS
             await db.emailDelivery.updateMany({
                 where: { id: { in: chunk.map((r) => r.id) } },
-                data: { status: 'FAILED', error },
+                data: { status: giveUp ? 'FAILED' : 'QUEUED', error, attempts },
             })
-            summary.failed += chunk.length
-            if (isPermanentError(err)) summary.permanentFailed += chunk.length
-            logger.warn(fileName, `${batchKey}: chunk failed — ${error}`)
+            if (!giveUp) summary.retrying += chunk.length
+            logger.warn(
+                fileName,
+                `${batchKey}: chunk failed (attempt ${attempts}, ${giveUp ? 'giving up' : 'will retry'}) — ${error}`,
+            )
         }
     }
+    summary.failed = await db.emailDelivery.count({ where: { batchKey, status: 'FAILED' } })
 
     logger.info(
         fileName,
-        `${batchKey}: ${summary.sent} sent, ${summary.failed} failed of ${summary.queued} queued`,
+        `${batchKey}: ${summary.sent} sent, ${summary.retrying} retrying, ` +
+            `${summary.failed} failed of ${summary.queued} queued`,
     )
     return summary
 }

@@ -353,6 +353,8 @@ model EmailDelivery {
   resendId  String?     @unique
   status    EmailStatus @default(QUEUED)
   error     String?
+  // Transient send failures so far; the row stays QUEUED until MAX_SEND_ATTEMPTS.
+  attempts  Int         @default(0)
   // Groups a fan-out so a retried job can resume mid-batch instead of restarting.
   batchKey  String?
   createdAt DateTime    @default(now())
