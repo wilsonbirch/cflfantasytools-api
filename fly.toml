@@ -66,6 +66,16 @@ kill_timeout = '300s'
   auto_start_machines = true
   min_machines_running = 0
 
+  # Memory cap for the 512mb web VM. Even after the GraphQL limits in #82,
+  # ~100 concurrent near-limit queries (~2.9 KB) OOM it and 25 peak at
+  # 300-410MB. Above hard_limit Fly Proxy queues the request until this machine
+  # frees a slot (and may return 503 under sustained overload) instead of
+  # letting it in. Real traffic is sequential per user, so 15 is plenty.
+  [http_service.concurrency]
+    type = 'requests'
+    soft_limit = 10
+    hard_limit = 15
+
   [[http_service.checks]]
     method = 'GET'
     path = '/health'
