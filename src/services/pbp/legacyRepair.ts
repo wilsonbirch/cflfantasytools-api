@@ -4,9 +4,8 @@
 // their own official final (`scoreboardInfo`) — the "~45% of games stamped with
 // the wrong team" in the backlog. The parser was not misreading the rows: the
 // rows themselves are wrong, in the feed, in the ways below. With them repaired
-// 151 of the 190 reach the final. Of the 39 that do not, 12 contain a safety,
-// which the parser does not score in any era; most of the rest are a point or
-// two out, on rows the feed never recorded.
+// 164 of the 190 reach the final (with safeties scored, parseDescription.ts);
+// most of the rest are a point or two out, on rows the feed never recorded.
 //
 //  1. GHOST COPIES. Genius re-sequenced drives after the game (the copies share
 //     one post-game timestamp), and the old rows stayed in `playByPlayInfo.ALL`.
@@ -17,7 +16,8 @@
 //     twice, and they hand the other team's plays — and its touchdowns — to the
 //     wrong drive, which corrupts the expected-points label of every drive in
 //     that half. A field goal or convert keyed twice in a row is the same fault
-//     inside one drive.
+//     inside one drive. 11 more ghosts had their text or start position edited
+//     after the copy was made, so they are not exact copies (9889353 `2-6`).
 //  2. A `Touchdown` subtype on a play whose text is an ordinary gain ("rush
 //     middle for 2 yards gain to the BC52"). The description was corrected and
 //     the subtype was not. 11 rows, all 2023.
@@ -25,12 +25,13 @@
 //     by penalty" or wiped as NO PLAY: a `Success` worth 3, or a missed kick
 //     returned for a touchdown worth 6. 10 rows.
 //  4. A missed field goal that conceded a single ("NO GOOD ... SINGLE") arrives
-//     as `Failed`, and so scored nothing. 42 rows, 19 in 2023 and 23 in 2024 —
-//     not counting a ghost of one, stamped with the other side (9889353).
+//     as `Failed`, and so scored nothing. 42 rows, 19 in 2023 and 23 in 2024.
+//     Three more singles arrive as `Penalty`: a flag on the play that did not
+//     wipe the single.
 //
 // The play TEXT is the authority throughout: it is what the official final
 // agrees with. Every rule here fires only on a row whose own text contradicts
-// its own fields, or on an exact duplicate, so a clean payload passes through
+// its own fields, or on a copy of a play, so a clean payload passes through
 // untouched — but it is still applied to the PRE_2026 era only (see
 // parsePlays.server.ts), because that is the only corpus it was measured on.
 
@@ -46,6 +47,8 @@ export type LegacyRepairSummary = {
     fieldGoalsNullified: number
     /** Missed field goals that conceded a single, rescored as `Single`. */
     missedFieldGoalSingles: number
+    /** Kicks that conceded a single under a flag that did not wipe it, rescored as `Single`. */
+    penaltySingles: number
 }
 
 export type LegacyRepair = {
@@ -74,7 +77,13 @@ const contentKey = (p: RawPlay): string =>
     ].join('\u0001')
 
 /**
- * Game time as one increasing number, or null when the row carries no clock.
+ * Game time as one increasing number, or null when the row carries no clock —
+ * or one its own text contradicts by more than a minute. The text's clock
+ * ("..., clock 10:52") is the play's end: in the 2,095 legacy rows that carry
+ * both, about 45 are 20-52s apart and only 4 more than a minute (582, 484, 93,
+ * 64s). A field clock off by ten minutes (9889353 `23-1`: 01:10 against
+ * "clock 10:52") would place the row, and every ghost test anchored on it,
+ * in the wrong part of the quarter.
  * The clock counts DOWN within a period, so elapsed time is its complement.
  * Periods are spaced 1000 apart, not 900: the end of one quarter (00:00) must
  * come strictly before the start of the next (15:00), or a second-quarter row
@@ -83,10 +92,13 @@ const contentKey = (p: RawPlay): string =>
 function elapsed(p: RawPlay): number | null {
     const m = /^(\d{1,2}):(\d{2})$/.exec(p.clock)
     if (!m) return null
+    const said = /clock (\d{1,2}):(\d{2})/.exec(p.description)
+    const seconds = Number(m[1]) * 60 + Number(m[2])
+    if (said && Math.abs(seconds - (Number(said[1]) * 60 + Number(said[2]))) > 60) return null
     const period =
         p.phase === 'Overtime' ? 4 + (Number(p.phaseQualifier) || 1) : Number(p.phaseQualifier)
     if (!Number.isFinite(period)) return null
-    return period * 1000 + (900 - (Number(m[1]) * 60 + Number(m[2])))
+    return period * 1000 + (900 - seconds)
 }
 
 /**
@@ -153,13 +165,6 @@ function playerTeams(chrono: RawPlay[], duplicated: Set<RawPlay>): Map<string, s
         if (ranked.length === 1 || ranked[0][1] > ranked[1][1]) teams.set(who, ranked[0][0])
     }
     return teams
-}
-
-/** Each drive's owner: the team of its first row, as `groupIntoDrives` decides it. */
-function driveOwners(chrono: RawPlay[]): Map<number, string> {
-    const owners = new Map<number, string>()
-    for (const p of chrono) if (!owners.has(driveOf(p))) owners.set(driveOf(p), p.teamId)
-    return owners
 }
 
 /** Keep only the best-scoring members; all of them when none can be scored. */
@@ -248,12 +253,12 @@ export function repairLegacyPlays(chrono: RawPlay[]): LegacyRepair {
         touchdownsCleared: 0,
         fieldGoalsNullified: 0,
         missedFieldGoalSingles: 0,
+        penaltySingles: 0,
     }
 
     const clusters = duplicateClusters(chrono)
     const duplicated = new Set(clusters.flat())
     const teamOfPlayer = playerTeams(chrono, duplicated)
-    const owners = driveOwners(chrono)
 
     const kept = new Set<RawPlay>()
     let open = clusters.map((cluster) => candidatesOf(cluster, chrono, duplicated, teamOfPlayer))
@@ -290,18 +295,28 @@ export function repairLegacyPlays(chrono: RawPlay[]): LegacyRepair {
     for (const candidates of open) kept.add(candidates[candidates.length - 1])
 
     const dropped = new Set<RawPlay>(clusters.flat().filter((p) => !kept.has(p)))
-    summary.duplicatesDropped = dropped.size
 
-    // A single is the kicking side's point. A missed field goal stamped with a
-    // team that is not the kicker's — and in a drive that is not his side's — is
-    // a ghost the duplicate test could not see (its return yardage was edited:
-    // 9889353 `2-6`, Maltos's miss for Montreal under Ottawa's id), and scoring
-    // it would hand Ottawa a single it never got.
-    const kickedByOwnSide = (p: RawPlay): boolean => {
-        const kicker = leadPlayerOf(p.description)
-        const side = kicker ? teamOfPlayer.get(kicker) : undefined
-        return side === undefined || (p.teamId === side && owners.get(driveOf(p)) === side)
+    // EDITED GHOSTS. Some ghosts had their text or start position edited after
+    // the copy was made (9889353 `2-6` says "return 0 yards" where the real
+    // `1-9` says 4; 9889345 `30-2` is a "2nd & 67"), so they are not identical
+    // and the test above cannot see them. Such a row is stamped against its own
+    // named player's team, and an adjacent drive holds the same snap — quarter,
+    // clock, play type, player — stamped with that player's team: the same
+    // fault as above. 11 rows in 9 games.
+    const snap = (p: RawPlay): string =>
+        [p.phase, p.phaseQualifier, p.clock, p.type, leadPlayerOf(p.description)].join('\u0001')
+    const survivors = chrono.filter((p) => !dropped.has(p))
+    for (const p of survivors) {
+        const who = p.type === 'Penalty' || !p.clock ? null : leadPlayerOf(p.description)
+        const side = who ? teamOfPlayer.get(who) : undefined
+        if (side === undefined || p.teamId === side) continue
+        const twin = survivors.some(
+            (q) =>
+                q.teamId === side && Math.abs(driveOf(q) - driveOf(p)) === 1 && snap(q) === snap(p),
+        )
+        if (twin) dropped.add(p)
     }
+    summary.duplicatesDropped = dropped.size
 
     const plays: RawPlay[] = []
     for (const p of chrono) {
@@ -320,10 +335,19 @@ export function repairLegacyPlays(chrono: RawPlay[]): LegacyRepair {
             p.type === 'FieldGoal' &&
             p.subType === 'Failed' &&
             /\bSINGLE\b/.test(p.description) &&
-            !WIPED.test(p.description) &&
-            kickedByOwnSide(p)
+            !WIPED.test(p.description)
         ) {
             summary.missedFieldGoalSingles += 1
+            plays.push({ ...p, subType: 'Single', isScoring: true })
+        } else if (
+            // A single with a flag on the play: the subtype says Penalty, the
+            // text says SINGLE and nothing wiped it (9889333 `11-4`: the punt
+            // out of the end zone, then roughness enforced from the CGY-20).
+            p.subType === 'Penalty' &&
+            /\bSINGLE\b/.test(p.description) &&
+            !WIPED.test(p.description)
+        ) {
+            summary.penaltySingles += 1
             plays.push({ ...p, subType: 'Single', isScoring: true })
         } else {
             plays.push(p)

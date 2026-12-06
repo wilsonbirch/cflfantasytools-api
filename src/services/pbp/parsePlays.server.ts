@@ -34,9 +34,11 @@ export const fieldLengthForEra = (era: RuleEra): number => (era === 'E2027' ? 10
  * md5(response); v2 covers the signed drive points (#26) and fixture metadata (#29);
  * v3 adds lost fumbles (`Play.fumbleLostBy`) and the corrected fumble turnovers;
  * v4 repairs the 2023/24 payloads before parsing (legacyRepair.ts) — ghost copies
- * of plays dropped, subtypes that contradict the play text corrected.
+ * of plays dropped, subtypes that contradict the play text corrected; v5 scores
+ * safeties (every era), and in 2023/24 drops ghosts with edited text, scores
+ * singles under a flag and ignores a clock its own text contradicts (9889353).
  */
-export const PARSER_VERSION = 4
+export const PARSER_VERSION = 5
 
 type MatchInfo = {
     scheduledStartTime?: string
@@ -115,7 +117,8 @@ export async function parseGame(gameId: number): Promise<ParseSummary | null> {
                 fileName,
                 `game ${gameId}: legacy repair dropped ${s.duplicatesDropped} ghost row(s), ` +
                     `cleared ${s.touchdownsCleared} touchdown(s), nullified ${s.fieldGoalsNullified} ` +
-                    `field goal(s), scored ${s.missedFieldGoalSingles} missed-field-goal single(s)`,
+                    `field goal(s), scored ${s.missedFieldGoalSingles} missed-field-goal single(s) ` +
+                    `and ${s.penaltySingles} single(s) under a flag`,
             )
         }
     }

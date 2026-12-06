@@ -229,6 +229,24 @@ describe('repairLegacyPlays: subtypes the play text contradicts', () => {
         expect(points(after)).toBeNull()
     })
 
+    it('scores a single that arrived under a Penalty subtype', () => {
+        // EDM at CGY 2023 (9889333): the punt goes out of the end zone, SINGLE,
+        // then roughness is enforced from the CGY-20. The flag did not wipe it.
+        const { before, after } = one('penaltySingle_9889333')
+        expect(before.subType).toBe('Penalty')
+        expect(points(before)).toBeNull()
+        expect(after.subType).toBe('Single')
+        expect(after.isScoring).toBe(true)
+        expect(points(after)).toBe(1)
+    })
+
+    it('leaves a single under a flag unscored when the flag nullified it', () => {
+        // EDM–BC 2024 (10798055): "SINGLE nullified by penalty ... NO PLAY".
+        const { before, after } = one('penaltySingleNullified_10798055')
+        expect(after).toBe(before)
+        expect(points(after)).toBeNull()
+    })
+
     it('scores the single conceded on a missed field goal', () => {
         // "NO GOOD ... End Of Play SINGLE" arrives as Failed and scored nothing.
         const { before, after } = one('missedFieldGoalSingle_9889298')
@@ -239,13 +257,13 @@ describe('repairLegacyPlays: subtypes the play text contradicts', () => {
 })
 
 describe('repairLegacyPlays: a ghost the duplicate test cannot see', () => {
-    it('does not score a missed-field-goal single for a side that was not kicking', () => {
+    it('drops a ghost whose text was edited, stamped against its own kicker', () => {
         // OTT–MTL 2023 (9889353): Maltos's miss for Montreal is 1-9, and again
         // 2-6 under Ottawa's id with the return yardage edited (0 yards, not
-        // 4), so it is not a duplicate. Both say SINGLE; only Montreal's counts.
+        // 4), so it is not an exact copy. Both say SINGLE; only Montreal's counts.
         // Maltos's later kicks in the same game are in, as in the full payload:
         // they are what says which side he kicks for.
-        const { plays } = repairLegacyPlays(
+        const { plays, dropped } = repairLegacyPlays(
             chronological([
                 ...snippets['ghostMissedFieldGoal_9889353'],
                 ...snippets['strayConvert_9889353'],
@@ -254,8 +272,24 @@ describe('repairLegacyPlays: a ghost the duplicate test cannot see', () => {
         const kick = (id: string) => plays.find((p) => p.id === id)
         expect(kick('1-9')?.subType).toBe('Single')
         expect(kick('1-9')?.teamId).toBe(MTL)
-        expect(kick('2-6')?.subType).toBe('Failed')
-        expect(kick('2-6')?.teamId).toBe(OTT)
+        expect(kick('2-6')).toBeUndefined()
+        expect(dropped.find((p) => p.id === '2-6')?.teamId).toBe(OTT)
+    })
+
+    it('puts the convert in the drive of the touchdown when a clock field contradicts its own text', () => {
+        // OTT–MTL 2023 (9889353): Montreal's strip-sack touchdown is 23-1 and its
+        // convert 23-2, keyed again as 22-7 on the end of the drive before. 23-1's
+        // clock field says 01:10, its own text "clock 10:52"; read at 01:10 it
+        // made the real convert look out of time and kept the ghost.
+        const raw = rows('strayConvert_9889353')
+        const { plays, dropped } = repairLegacyPlays(raw)
+        expect(ids(dropped)).toEqual(['22-7'])
+        const drives = groupIntoDrives(plays)
+        const drive = (n: number) => drives.find((d) => d.number === n)
+        expect(ids(drive(22)?.plays ?? [])).not.toContain('22-7')
+        expect(ids(drive(23)?.plays ?? [])).toContain('23-2')
+        // The single on 22-6 is all Montreal's drive 22 scored.
+        expect(driveOutcome(drive(22)!).points).toBe(1)
     })
 })
 
