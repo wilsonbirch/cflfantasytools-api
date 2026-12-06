@@ -1,8 +1,14 @@
-import { beforeAll, describe, expect, it } from 'vitest'
-import { __setSecretForTest } from '~/lib/auth.server'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { __setSecretForTest, signAccessToken } from '~/lib/auth.server'
 import { __setAppSecretForTest, signUnsubscribeToken } from '~/lib/signedLinks.server'
 import { db } from '~/lib/db.server'
 import { executeOperation } from './setup/yogaClient'
+
+// Real signer by default; a test can make one call fail to simulate a blip mid-rotation.
+vi.mock('~/lib/auth.server', async (importOriginal) => {
+    const mod = await importOriginal<typeof import('~/lib/auth.server')>()
+    return { ...mod, signAccessToken: vi.fn(mod.signAccessToken) }
+})
 
 type Payload = {
     accessToken: string
@@ -175,6 +181,39 @@ describe('refresh', () => {
         })
         expect(code(after)).toBe('UNAUTHENTICATED')
         expect(await db.session.count({ where: { revokedAt: null } })).toBe(0)
+    })
+
+    it('leaves the old token valid when minting the new pair fails', async () => {
+        const first = await register()
+        vi.mocked(signAccessToken).mockRejectedValueOnce(new Error('blip'))
+        const failed = await executeOperation({
+            query: REFRESH,
+            variables: { t: first.refreshToken },
+        })
+        expect(failed.errors).toBeDefined()
+        expect(await db.session.count({ where: { revokedAt: null } })).toBe(1)
+        expect(await db.session.count()).toBe(1)
+
+        const retry = await executeOperation<{ refresh: Payload }>({
+            query: REFRESH,
+            variables: { t: first.refreshToken },
+        })
+        expect(retry.errors).toBeUndefined()
+        expect(retry.data!.refresh.account.uuid).toBe(first.account.uuid)
+    })
+
+    it('lets exactly one of two concurrent refreshes with the same token win', async () => {
+        const first = await register()
+        const results = await Promise.all(
+            [1, 2].map(() =>
+                executeOperation<{ refresh: Payload }>({
+                    query: REFRESH,
+                    variables: { t: first.refreshToken },
+                }),
+            ),
+        )
+        expect(results.filter((r) => !r.errors && r.data?.refresh).length).toBe(1)
+        expect(results.filter((r) => code(r) === 'UNAUTHENTICATED').length).toBe(1)
     })
 
     it('rejects an unknown or expired token', async () => {
