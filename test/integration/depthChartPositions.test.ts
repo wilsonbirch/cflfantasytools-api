@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { db } from '~/lib/db.server'
+import { redateLateCharts } from '~/services/depthCharts/chartWeek.server'
 import { parseChartPositions } from '~/services/depthCharts/parsePositions.server'
 import { parseGame } from '~/services/pbp/parsePlays.server'
 import { executeOperation } from './setup/yogaClient'
@@ -56,7 +57,13 @@ async function seedTeams() {
 async function seedChart(
     teamId: number,
     pdf: Buffer,
-    opts: { week?: number; publishedAt?: Date; href?: string } = {},
+    opts: {
+        week?: number
+        publishedAt?: Date
+        href?: string
+        title?: string
+        season?: string
+    } = {},
 ) {
     const list = await db.depthChartList.upsert({
         where: { teamId_year: { teamId, year: 2026 } },
@@ -67,10 +74,10 @@ async function seedChart(
         data: {
             teamId,
             depthChartListId: list.id,
-            title: `Week ${opts.week ?? 12}`,
+            title: opts.title ?? `Week ${opts.week ?? 12}`,
             value: opts.href ?? `https://example.test/${teamId}-w${opts.week ?? 12}.pdf`,
             year: 2026,
-            season: 'regular',
+            season: opts.season ?? 'regular',
             week: opts.week ?? 12,
             publishedAt: opts.publishedAt ?? new Date('2026-08-12T18:00:00Z'),
         },
@@ -218,6 +225,53 @@ describe('alignment over GraphQL', () => {
         expect(r.data!.none).toBeNull()
     })
 
+    it("gives preseason charts no game week: week 1 is the opener's chart alone", async () => {
+        const { cgy } = await seedTeams()
+        await seedChart(cgy.id, CGY_PDF, {
+            week: 1,
+            season: 'pre',
+            title: 'Preseason, Fri, May 29',
+            publishedAt: new Date('2026-05-28T12:00:00Z'),
+        })
+        await parseChartPositions(cgy.id, 2026)
+        const q = `{
+            w1: teamAlignment(teamSlug: "calgary-stampeders", year: 2026, week: 1) { week }
+            newest: teamAlignment(teamSlug: "calgary-stampeders", year: 2026) {
+                weeks chart { season title }
+            }
+        }`
+        type Q = {
+            w1: { week: number } | null
+            newest: { weeks: number[]; chart: { season: string; title: string } } | null
+        }
+        // Only a preseason chart: no week 1, but still there as preseason.
+        let r = await executeOperation<Q>({ query: q })
+        expect(r.errors).toBeUndefined()
+        expect(r.data!.w1).toBeNull()
+        expect(r.data!.newest).toEqual({
+            weeks: [],
+            chart: { season: 'pre', title: 'Preseason, Fri, May 29' },
+        })
+
+        // The opener's chart, posted before the preseason one was (a re-post
+        // would sort either way): week 1 is the regular-season chart regardless.
+        await seedChart(cgy.id, BC_PDF, {
+            week: 1,
+            title: 'Week 1, Thu, June 4',
+            publishedAt: new Date('2026-05-20T12:00:00Z'),
+        })
+        await parseChartPositions(cgy.id, 2026)
+        r = await executeOperation<Q>({
+            query: `{ w1: teamAlignment(teamSlug: "calgary-stampeders", year: 2026, week: 1) {
+                week chart { season title } weeks } }`,
+        })
+        expect(r.data!.w1).toEqual({
+            week: 1,
+            chart: { season: 'regular', title: 'Week 1, Thu, June 4' },
+            weeks: [1],
+        })
+    })
+
     it('labels game and season stats with the chart slot', async () => {
         const { cgy } = await seedTeams()
         // The game is CGY v SSK on 2026-05-18; the chart is published the day before.
@@ -253,6 +307,35 @@ describe('alignment over GraphQL', () => {
         )
         const season = r.data!.playerSeasonStats.find((l) => l.player === '#85 J.Philpot')
         expect(season?.primaryAlignment).toBe('2WK')
+    })
+
+    it('attaches a chart found long after its game once it is re-dated', async () => {
+        const { cgy } = await seedTeams()
+        await db.game.create({
+            data: {
+                id: 13419665,
+                response: readFileSync('test/fixtures/pbp/widget-payload.json', 'utf8'),
+                year: 2026,
+            },
+        })
+        await parseGame(13419665)
+        // The game's chart, stored by the November backfill: seen months later.
+        await seedChart(cgy.id, CGY_PDF, {
+            week: 1,
+            title: 'CGY vs SSK, Monday, May 18',
+            publishedAt: new Date('2026-11-08T21:14:00Z'),
+        })
+        await parseChartPositions(cgy.id, 2026)
+        const philpot = async () => {
+            const r = await executeOperation<{
+                game: { playerStats: { player: string; alignment: string | null }[] }
+            }>({ query: '{ game(id: 13419665) { playerStats { player alignment } } }' })
+            return r.data!.game.playerStats.find((l) => l.player === '#85 J.Philpot')?.alignment
+        }
+        expect(await philpot()).toBeNull()
+
+        await redateLateCharts({ year: 2026, apply: true })
+        expect(await philpot()).toBe('2WK')
     })
 
     it('gives no alignment when the only chart is from a different game week', async () => {

@@ -69,6 +69,10 @@ builder.prismaObject('DepthChart', {
     }),
 })
 
+// Preseason charts are stored as week 1 but belong to no game week: the
+// opener's week 1 holds only regular-season charts (decided 2026-12).
+const GAME_WEEK = { season: { not: 'pre' } } as const
+
 type TeamAlignmentRow = { chartId: number; teamId: number; year: number; week: number }
 
 const TeamAlignmentType = builder.objectRef<TeamAlignmentRow>('TeamAlignment').implement({
@@ -77,10 +81,11 @@ const TeamAlignmentType = builder.objectRef<TeamAlignmentRow>('TeamAlignment').i
         year: t.exposeInt('year'),
         week: t.exposeInt('week'),
         weeks: t.intList({
-            description: 'Every week of the season with a chart that parsed OK, ascending.',
+            description:
+                'Every game week of the season with a chart that parsed OK, ascending. Preseason charts have no game week.',
             resolve: async (r) => {
                 const rows = await db.depthChart.findMany({
-                    where: { teamId: r.teamId, year: r.year, parseStatus: 'OK' },
+                    where: { ...GAME_WEEK, teamId: r.teamId, year: r.year, parseStatus: 'OK' },
                     distinct: ['week'],
                     select: { week: true },
                     orderBy: { week: 'asc' },
@@ -127,7 +132,7 @@ builder.queryFields((t) => ({
         type: TeamAlignmentType,
         nullable: true,
         description:
-            "The newest parsed chart for the team's week (or the season's newest when week is omitted); null when none has parsed OK.",
+            "The newest parsed chart for the team's game week, never a preseason chart (or the season's newest, preseason included, when week is omitted); null when none has parsed OK.",
         args: {
             teamSlug: t.arg.string({ required: true }),
             year: t.arg.int({ required: true }),
@@ -139,7 +144,7 @@ builder.queryFields((t) => ({
                     Team: { slug: teamSlug },
                     year,
                     parseStatus: 'OK',
-                    ...(week == null ? {} : { week }),
+                    ...(week == null ? {} : { ...GAME_WEEK, week }),
                 },
                 orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
                 select: { id: true, teamId: true, year: true, week: true },

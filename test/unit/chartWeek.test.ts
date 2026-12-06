@@ -3,6 +3,9 @@ import { parseHTML } from 'linkedom'
 import { describe, expect, it } from 'vitest'
 import { TEAMS } from '~/data/teams'
 import {
+    chartGameDay,
+    chartPublishedAt,
+    dayToIso,
     deriveChartWeek,
     easternDay,
     firstSeenWeek,
@@ -484,6 +487,69 @@ describe('easternDay', () => {
     it('puts a late western kickoff on the Eastern calendar day', () => {
         expect(easternDay(new Date('2026-09-26T02:00:00Z'))).toBe(
             Date.UTC(2026, 8, 25) / 86_400_000,
+        )
+    })
+})
+
+describe('chartGameDay and chartPublishedAt (dating a chart found late)', () => {
+    const gameDay = (abbr: string, title: string, href = 'https://x/a.pdf') =>
+        chartGameDay({ team: abbr, year: 2026, title, href }, REAL)
+    const iso = (abbr: string, title: string, href?: string) => {
+        const g = gameDay(abbr, title, href)
+        return g && dayToIso(g.day)
+    }
+
+    it('is the printed date, from the title or the filename', () => {
+        expect(iso('SSK', 'Week 14 (LDC), Sunday, Sept 6, WPG @ SSK')).toBe('2026-09-06')
+        expect(iso('CGY', 'Game 12, EDM, CGY', 'https://x/260907-vsEDM-position-chart.pdf')).toBe(
+            '2026-09-07',
+        )
+    })
+
+    it("is the club's own fixture in a printed week when there is no date", () => {
+        expect(iso('SSK', 'Week 14 depth chart')).toBe('2026-09-06')
+    })
+
+    it('is null for a chart that names no game, or an undated preseason one', () => {
+        expect(gameDay('SSK', 'Depth chart')).toBeNull()
+        expect(gameDay('SSK', 'Preseason Week 1')).toBeNull()
+    })
+
+    it("dates every club's real charts except undated preseason ones", () => {
+        for (const t of TEAMS) {
+            for (const i of chartsOf(t.abbreviation)) {
+                const input = { team: t.abbreviation, year: 2026, title: i.title, href: i.href }
+                const derived = deriveChartWeek({ ...input, page: i.page }, REAL)!
+                if (derived.season === 'pre') continue
+                expect(chartGameDay(input, REAL), `${t.abbreviation} ${i.title}`).not.toBeNull()
+            }
+        }
+    })
+
+    const sept6 = Date.UTC(2026, 8, 6) / 86_400_000
+
+    it('keeps the time a chart was seen up to noon UTC the day after its game', () => {
+        for (const seen of [
+            '2026-09-04T15:00:00Z',
+            '2026-09-07T03:00:00Z',
+            '2026-09-07T11:59:00Z',
+        ]) {
+            expect(chartPublishedAt(new Date(seen), sept6).toISOString()).toBe(
+                new Date(seen).toISOString(),
+            )
+        }
+    })
+
+    it('dates a chart seen later by its game day: the backfill of 2026-11-08', () => {
+        // Past kickoff + 24h, where gameAlignments stops looking: re-dated.
+        expect(chartPublishedAt(new Date('2026-09-07T23:00:00Z'), sept6).toISOString()).toBe(
+            '2026-09-06T00:00:00.000Z',
+        )
+        expect(chartPublishedAt(new Date('2026-11-08T21:14:00Z'), sept6).toISOString()).toBe(
+            '2026-09-06T00:00:00.000Z',
+        )
+        expect(chartPublishedAt(new Date('2026-11-08T21:14:00Z'), null).toISOString()).toBe(
+            '2026-11-08T21:14:00.000Z',
         )
     })
 })
