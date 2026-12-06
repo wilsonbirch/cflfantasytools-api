@@ -570,7 +570,7 @@ type Query {
   team(slug: String!): Team
 
   """
-  The newest parsed chart for the team's week (or the season's newest when week is omitted); null when none has parsed OK.
+  The newest parsed chart for the team's game week, never a preseason chart (or the season's newest, preseason included, when week is omitted); null when none has parsed OK.
   """
   teamAlignment(teamSlug: String!, week: Int, year: Int!): TeamAlignment
 
@@ -642,7 +642,9 @@ type TeamAlignment {
   team: Team!
   week: Int!
 
-  """Every week of the season with a chart that parsed OK, ascending."""
+  """
+  Every game week of the season with a chart that parsed OK, ascending. Preseason charts have no game week.
+  """
   weeks: [Int!]!
   year: Int!
 }

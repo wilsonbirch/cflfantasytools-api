@@ -1,6 +1,10 @@
 import { db } from '~/lib/db.server'
+import { logger } from '~/lib/logger.server'
 import { seasonGameweeks } from '~/services/gamezone/gameweeks.server'
 import {
+    chartGameDay,
+    chartPublishedAt,
+    dayToIso,
     deriveChartWeek,
     firstSeenWeek,
     type ChartSchedule,
@@ -50,14 +54,15 @@ export async function loadChartSchedule(
 
 /**
  * Season and week for each newly found chart, in order: what the chart says
- * about its game, else the week it was first seen.
+ * about its game, else the week it was first seen. publishedAt is now, or its
+ * game day for a chart found after its game.
  */
 export async function weeksForNewCharts(
     teamId: number,
     year: number,
     items: DepthChartItem[],
     now = new Date(),
-): Promise<DepthChartInfo[]> {
+): Promise<(DepthChartInfo & { publishedAt: Date })[]> {
     if (items.length === 0) return []
     const schedule = await loadChartSchedule(year)
     const { abbreviation: team } = await db.team.findUniqueOrThrow({
@@ -66,11 +71,20 @@ export async function weeksForNewCharts(
     })
     const seen = firstSeenWeek(schedule.gameweeks, now)
     return items.map((item) => {
-        const derived = deriveChartWeek(
-            { team, year, title: item.title, href: item.href, page: item.page },
-            schedule,
-        )
-        return derived ? { season: derived.season, week: derived.week } : seen
+        const input = { team, year, title: item.title, href: item.href, page: item.page }
+        const derived = deriveChartWeek(input, schedule)
+        const publishedAt = chartPublishedAt(now, chartGameDay(input, schedule)?.day ?? null)
+        if (publishedAt !== now) {
+            logger.info(
+                'services/depthCharts/chartWeek',
+                `"${item.title}": found ${now.toISOString()} after its game; ` +
+                    `dated ${publishedAt.toISOString()}`,
+            )
+        }
+        return {
+            ...(derived ? { season: derived.season, week: derived.week } : seen),
+            publishedAt,
+        }
     })
 }
 
@@ -143,6 +157,69 @@ export async function rederiveChartWeeks(opts: {
                     data: { week: derived.week },
                 }),
             ])
+        }
+    }
+    return out
+}
+
+export type RedatedChart = {
+    id: number
+    team: string
+    title: string
+    old: Date
+    new: Date
+    evidence: string
+    changed: boolean
+}
+
+/**
+ * Re-date a season's charts that were stored after their game (the November
+ * 2026 backfill): publishedAt becomes the game day (chartPublishedAt). Writes
+ * only when `apply` is set, and then only the rows that change.
+ */
+export async function redateLateCharts(opts: {
+    year: number
+    team?: string
+    apply: boolean
+}): Promise<RedatedChart[]> {
+    const schedule = await loadChartSchedule(opts.year)
+    const charts = await db.depthChart.findMany({
+        where: {
+            year: opts.year,
+            ...(opts.team ? { Team: { abbreviation: opts.team } } : {}),
+        },
+        select: {
+            id: true,
+            title: true,
+            value: true,
+            year: true,
+            publishedAt: true,
+            Team: { select: { abbreviation: true } },
+        },
+        orderBy: [{ teamId: 'asc' }, { publishedAt: 'asc' }, { id: 'asc' }],
+    })
+
+    const out: RedatedChart[] = []
+    for (const c of charts) {
+        const game = chartGameDay(
+            { team: c.Team.abbreviation, year: c.year, title: c.title, href: c.value },
+            schedule,
+        )
+        const next = chartPublishedAt(c.publishedAt, game?.day ?? null)
+        const changed = next.getTime() !== c.publishedAt.getTime()
+        out.push({
+            id: c.id,
+            team: c.Team.abbreviation,
+            title: c.title,
+            old: c.publishedAt,
+            new: next,
+            evidence: game
+                ? `game ${dayToIso(game.day)} from ${game.how}`
+                : 'no game to date it by; left as is',
+            changed,
+        })
+        if (opts.apply && changed) {
+            await db.depthChart.update({ where: { id: c.id }, data: { publishedAt: next } })
         }
     }
     return out
