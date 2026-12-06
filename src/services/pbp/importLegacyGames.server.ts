@@ -32,9 +32,9 @@ const fileName = 'services/pbp/importLegacyGames'
  */
 export const CORPUS_YEARS: readonly number[] = [2023, 2024]
 
-/** One row as it exists in the legacy `Game` table. */
+/** One row as it exists in the legacy `Game` table. Older dumps (Nov 2024) key it on TEXT. */
 export type LegacyGameRow = {
-    id: number
+    id: number | string
     year: number
     response: string
 }
@@ -98,7 +98,12 @@ export function evaluateLegacyGame(row: LegacyGameRow): EvaluatedGame {
     }
     const fixtureId = Number(rawId)
 
-    if (fixtureId !== row.id) {
+    // A TEXT id must be all digits; anything else cannot name a fixture.
+    if (!/^\d+$/.test(String(row.id))) {
+        return { ok: false, reason: `game ${row.id}: legacy id is not numeric` }
+    }
+
+    if (fixtureId !== Number(row.id)) {
         return {
             ok: false,
             reason: `game ${row.id}: payload describes fixture ${fixtureId} — refusing to import a mislabelled row`,
