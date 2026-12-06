@@ -131,13 +131,14 @@ export const JOB_HANDLERS: Record<string, JobHandler> = {
             typeof added === 'number' ? added : 0,
             typeof revised === 'number' ? revised : 0,
         )
+        // Transient failures are still QUEUED: retry the job to resend them.
+        if (result.retrying > 0) {
+            throw new Error(`${result.retrying} of ${result.queued} sends failed; retrying`)
+        }
+        // FAILED rows are terminal (a 4xx, or out of attempts): retrying cannot
+        // send them, but the job must not read as a success.
         if (result.failed > 0) {
-            const message = `${result.failed} of ${result.queued} sends failed`
-            // Every failed chunk was refused with a 4xx (bad key, unverified
-            // domain, invalid recipient): the same request would be refused again.
-            throw result.permanentFailed === result.failed
-                ? new PermanentError(message)
-                : new Error(message)
+            throw new PermanentError(`${result.failed} alert email(s) failed for good`)
         }
     },
 }

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { db } from '~/lib/db.server'
 import { __setAppSecretForTest, signUnsubscribeToken } from '~/lib/signedLinks.server'
-import { sendChartAlert } from '~/services/email/chartAlert.server'
+import { MAX_SEND_ATTEMPTS, sendChartAlert } from '~/services/email/chartAlert.server'
 
 // The Resend API is never hit: fetch is injected, and what the service sends
 // over it is exactly what these tests assert on.
@@ -95,32 +95,123 @@ describe('sendChartAlert', () => {
         expect(await db.emailDelivery.count()).toBe(2)
     })
 
-    it('records a failed batch as FAILED with the error, and does not retry it', async () => {
+    it('leaves a 5xx batch QUEUED, and the retry sends it once under the same key', async () => {
+        // A Resend that honours idempotency keys, and whose first answer is a
+        // 500 *after* accepting the batch: the ambiguous failure a retry must
+        // not turn into a second email.
+        const keys: string[] = []
+        const bodies: unknown[][] = []
+        const delivered = new Map<string, unknown[]>()
+        const resend = (async (_input: string | URL | Request, init?: RequestInit) => {
+            const key = (init?.headers as Record<string, string>)['idempotency-key']
+            keys.push(key)
+            const body = JSON.parse(String(init?.body)) as unknown[]
+            bodies.push(body)
+            if (!delivered.has(key)) delivered.set(key, body)
+            return keys.length === 1
+                ? new Response('{"message":"internal"}', { status: 500 })
+                : new Response(JSON.stringify({ data: body.map((_, i) => ({ id: `re_${i}` })) }), {
+                      status: 200,
+                  })
+        }) as unknown as typeof fetch
+
+        const first = await sendChartAlert(teamId, 101, 0, 1, resend)
+        expect(first).toMatchObject({ sent: 0, retrying: 2, failed: 0 })
+        let rows = await db.emailDelivery.findMany({ orderBy: { id: 'asc' } })
+        expect(rows.every((r) => r.status === 'QUEUED' && r.attempts === 1)).toBe(true)
+        expect(rows[0].error).toContain('500')
+
+        const retry = await sendChartAlert(teamId, 101, 0, 1, resend)
+        expect(retry).toMatchObject({ queued: 2, sent: 2, retrying: 0, failed: 0 })
+        expect(keys).toHaveLength(2)
+        expect(keys[1]).toBe(keys[0])
+        // Same key with a changed body is a 409 from Resend, not a dedupe.
+        expect(bodies[1]).toEqual(bodies[0])
+        expect(delivered.size).toBe(1)
+        rows = await db.emailDelivery.findMany({ orderBy: { id: 'asc' } })
+        expect(rows.every((r) => r.status === 'SENT' && r.resendId)).toBe(true)
+    })
+
+    it('fails a batch Resend refuses with a 4xx for good, without retrying it', async () => {
         const sent: Sent[] = []
-        const summary = await sendChartAlert(teamId, 101, 0, 1, capture(sent, 500))
-        expect(summary).toMatchObject({ sent: 0, failed: 2 })
+        const summary = await sendChartAlert(teamId, 101, 1, 0, capture(sent, 422))
+        expect(summary).toMatchObject({ sent: 0, retrying: 0, failed: 2 })
         const rows = await db.emailDelivery.findMany()
-        expect(rows.every((r) => r.status === 'FAILED' && r.error?.includes('500'))).toBe(true)
+        expect(rows.every((r) => r.status === 'FAILED' && r.error?.includes('422'))).toBe(true)
 
-        // FAILED is terminal for the batch: a retry re-queues nothing.
-        const retry = await sendChartAlert(teamId, 101, 0, 1, capture(sent))
-        expect(retry).toMatchObject({ queued: 0, sent: 0 })
+        // A rerun sends nothing, and still reports the failure.
+        const retry = await sendChartAlert(teamId, 101, 1, 0, capture(sent))
+        expect(retry).toMatchObject({ queued: 0, sent: 0, failed: 2 })
+        expect(sent).toHaveLength(1)
     })
 
-    it('counts a batch Resend refuses with a 4xx as permanently failed', async () => {
-        const summary = await sendChartAlert(teamId, 101, 1, 0, capture([], 422))
-        expect(summary).toMatchObject({ sent: 0, failed: 2, permanentFailed: 2 })
-    })
-
-    it('does not count a 5xx or a rate limit as permanent', async () => {
-        expect(await sendChartAlert(teamId, 101, 1, 0, capture([], 500))).toMatchObject({
-            failed: 2,
-            permanentFailed: 0,
-        })
+    it('retries a rate limit like a 5xx', async () => {
         expect(await sendChartAlert(teamId, 102, 1, 0, capture([], 429))).toMatchObject({
-            failed: 2,
-            permanentFailed: 0,
+            retrying: 2,
+            failed: 0,
         })
+    })
+
+    it('retries a 409 (the first request under the key may still be running)', async () => {
+        expect(await sendChartAlert(teamId, 102, 1, 0, capture([], 409))).toMatchObject({
+            retrying: 2,
+            failed: 0,
+        })
+    })
+
+    it('marks an accepted chunk SENT all or nothing', async () => {
+        // Resend accepts, but both ids are the same: the second row's update
+        // breaks resendId's unique index. Neither row may read SENT, or the
+        // retry would resend the other one as a new chunk under a new key.
+        const sameIds = (async (_input: string | URL | Request, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body)) as unknown[]
+            return new Response(JSON.stringify({ data: body.map(() => ({ id: 're_dup' })) }), {
+                status: 200,
+            })
+        }) as unknown as typeof fetch
+        expect(await sendChartAlert(teamId, 101, 1, 0, sameIds)).toMatchObject({
+            sent: 0,
+            retrying: 2,
+        })
+        const rows = await db.emailDelivery.findMany()
+        expect(rows.every((r) => r.status === 'QUEUED' && r.resendId === null)).toBe(true)
+    })
+
+    it(`gives up after ${MAX_SEND_ATTEMPTS} transient failures and reports it`, async () => {
+        const sent: Sent[] = []
+        for (let i = 1; i < MAX_SEND_ATTEMPTS; i += 1) {
+            expect(await sendChartAlert(teamId, 101, 1, 0, capture(sent, 503))).toMatchObject({
+                retrying: 2,
+                failed: 0,
+            })
+        }
+        const last = await sendChartAlert(teamId, 101, 1, 0, capture(sent, 503))
+        expect(last).toMatchObject({ sent: 0, retrying: 0, failed: 2 })
+        const rows = await db.emailDelivery.findMany()
+        expect(rows.every((r) => r.status === 'FAILED' && r.attempts === MAX_SEND_ATTEMPTS)).toBe(
+            true,
+        )
+        expect(new Set(sent.map((s) => s.headers['idempotency-key'])).size).toBe(1)
+
+        const after = await sendChartAlert(teamId, 101, 1, 0, capture(sent))
+        expect(after).toMatchObject({ queued: 0, sent: 0, failed: 2 })
+        expect(sent).toHaveLength(MAX_SEND_ATTEMPTS)
+    })
+
+    it('does not add a late subscriber to a retried batch (its key would change)', async () => {
+        await sendChartAlert(teamId, 101, 1, 0, capture([], 500))
+        const late = await db.account.create({
+            data: { email: 'late@example.com', password: 'x', uuid: 'uuid-late' },
+        })
+        await db.notificationSubscription.create({
+            data: { accountId: late.id, teamId, enabled: true },
+        })
+        const sent: Sent[] = []
+        expect(await sendChartAlert(teamId, 101, 1, 0, capture(sent))).toMatchObject({ sent: 2 })
+        expect((sent[0].body as { to: string }[]).map((e) => e.to).sort()).toEqual([
+            'a@example.com',
+            'b@example.com',
+        ])
     })
 
     it('skips entirely when sending is not configured', async () => {
