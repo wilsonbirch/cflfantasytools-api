@@ -80,7 +80,7 @@ async function main(): Promise<void> {
     await client.connect()
 
     const read = async (wanted: readonly number[]): Promise<LegacyGameRow[]> => {
-        const { rows } = await client.query<{ id: number; year: number; response: string }>(
+        const { rows } = await client.query<LegacyGameRow>(
             `SELECT id, year, response FROM "Game" WHERE year = ANY($1::int[]) ORDER BY id ASC`,
             [wanted],
         )

@@ -12,7 +12,7 @@ const payload = (over: Record<string, unknown> = {}) =>
         },
     })
 
-const row = (over: Partial<{ id: number; year: number; response: string }> = {}) => ({
+const row = (over: Partial<{ id: number | string; year: number; response: string }> = {}) => ({
     id: FIXTURE_ID,
     year: 2023,
     response: payload(),
@@ -34,6 +34,20 @@ describe('evaluateLegacyGame', () => {
         const result = evaluateLegacyGame(row())
 
         expect(result).toMatchObject({ ok: true, fixtureId: FIXTURE_ID, year: 2023, plays: 2 })
+    })
+
+    // The Nov 2024 dump (threedfv7) keys Game on TEXT, so pg hands back a string id.
+    it('accepts a TEXT legacy id and keys it on the numeric fixture id', () => {
+        const result = evaluateLegacyGame(row({ id: String(FIXTURE_ID) }))
+
+        expect(result).toMatchObject({ ok: true, fixtureId: FIXTURE_ID })
+    })
+
+    it('rejects a TEXT legacy id that is not numeric', () => {
+        const result = evaluateLegacyGame(row({ id: `${FIXTURE_ID}x` }))
+
+        expect(result).toMatchObject({ ok: false })
+        expect((result as { reason: string }).reason).toContain('not numeric')
     })
 
     it('carries the raw response through untouched', () => {
