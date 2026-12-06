@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { TEAMS } from '~/data/teams'
 import { db } from '~/lib/db.server'
 import { checkTeam } from '~/services/depthCharts/checkTeam.server'
-import { rederiveChartWeeks } from '~/services/depthCharts/chartWeek.server'
+import { redateLateCharts, rederiveChartWeeks } from '~/services/depthCharts/chartWeek.server'
 
 // The real 2026 Game Zone schedule (trimmed gameweeks.json): 21 gameweeks, 81
 // matches, no playoffs — loaded the way syncGameZone stores it. Gameweeks go in
@@ -234,13 +234,98 @@ describe('checkTeam stamps new charts with their game week', () => {
         )
         expect(r.addedCount).toBe(2)
         const charts = await db.depthChart.findMany({
-            select: { title: true, season: true, week: true },
+            select: { title: true, season: true, week: true, publishedAt: true },
             orderBy: { id: 'asc' },
         })
         expect(charts).toEqual([
-            { title: 'Game 12, EDM, CGY', season: 'regular', week: 14 },
-            // Says nothing about its game: the week it was first seen.
-            { title: 'Depth chart', season: expect.any(String), week: 16 },
+            // Found long after its game: dated by the game, not by the sweep.
+            {
+                title: 'Game 12, EDM, CGY',
+                season: 'regular',
+                week: 14,
+                publishedAt: new Date('2026-09-07T00:00:00Z'),
+            },
+            // Says nothing about its game: the week it was first seen, and now.
+            {
+                title: 'Depth chart',
+                season: expect.any(String),
+                week: 16,
+                publishedAt: expect.any(Date),
+            },
         ])
+        expect(Date.now() - charts[1].publishedAt.getTime()).toBeLessThan(60_000)
+    })
+})
+
+describe('redateLateCharts', () => {
+    const BACKFILL = new Date('2026-11-08T21:14:00Z')
+
+    async function seed() {
+        const teams = await seedRealSchedule()
+        const ssk = teams.get('SSK')!
+        const list = await db.depthChartList.create({ data: { teamId: ssk, year: 2026 } })
+        const chart = (title: string, publishedAt: Date) =>
+            db.depthChart.create({
+                data: {
+                    teamId: ssk,
+                    depthChartListId: list.id,
+                    title,
+                    value: `https://example.test/${encodeURIComponent(title)}.pdf`,
+                    year: 2026,
+                    season: 'regular',
+                    week: 21,
+                    publishedAt,
+                },
+            })
+        return {
+            // As the November 2026 backfill stored them: the time they were seen.
+            dated: await chart('Week 14 (LDC), Sunday, Sept 6, WPG @ SSK', BACKFILL),
+            weekOnly: await chart('Week 15 depth chart', BACKFILL),
+            blank: await chart('Depth chart', BACKFILL),
+            // Posted on time, two days before its game.
+            onTime: await chart(
+                'Week 3, Saturday, June 20, SSK @ CGY',
+                new Date('2026-06-18T16:00:00Z'),
+            ),
+        }
+    }
+
+    it('reports old and new dates with evidence and writes nothing on a dry run', async () => {
+        const { dated, weekOnly, blank, onTime } = await seed()
+        const rows = await redateLateCharts({ year: 2026, apply: false })
+        const by = new Map(rows.map((r) => [r.id, r]))
+
+        expect(by.get(dated.id)).toMatchObject({
+            new: new Date('2026-09-06T00:00:00Z'),
+            changed: true,
+        })
+        expect(by.get(dated.id)!.evidence).toContain('2026-09-06')
+        expect(by.get(weekOnly.id)!.changed).toBe(true)
+        expect(by.get(weekOnly.id)!.evidence).toContain('week 15')
+        expect(by.get(blank.id)).toMatchObject({ new: BACKFILL, changed: false })
+        expect(by.get(onTime.id)!.changed).toBe(false)
+
+        const stored = await db.depthChart.findMany({ where: { publishedAt: BACKFILL } })
+        expect(stored).toHaveLength(3)
+    })
+
+    it('writes the changed charts with --apply, and is idempotent', async () => {
+        const { dated, blank, onTime } = await seed()
+        await redateLateCharts({ year: 2026, apply: true })
+
+        const get = async (id: number) =>
+            (await db.depthChart.findUniqueOrThrow({ where: { id } })).publishedAt.toISOString()
+        expect(await get(dated.id)).toBe('2026-09-06T00:00:00.000Z')
+        expect(await get(blank.id)).toBe(BACKFILL.toISOString())
+        expect(await get(onTime.id)).toBe('2026-06-18T16:00:00.000Z')
+
+        const again = await redateLateCharts({ year: 2026, apply: true })
+        expect(again.filter((r) => r.changed)).toEqual([])
+    })
+
+    it('limits itself to one club with team', async () => {
+        await seed()
+        expect(await redateLateCharts({ year: 2026, team: 'CGY', apply: true })).toEqual([])
+        expect(await db.depthChart.count({ where: { publishedAt: BACKFILL } })).toBe(3)
     })
 })

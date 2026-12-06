@@ -138,7 +138,7 @@ export async function checkTeam(
             create: { teamId, year, value: items },
         })
         for (const [i, item] of added.entries()) {
-            const { season, week } = weeks[i]
+            const { season, week, publishedAt } = weeks[i]
             await tx.depthChart.create({
                 data: {
                     teamId,
@@ -148,6 +148,7 @@ export async function checkTeam(
                     year,
                     season,
                     week,
+                    publishedAt,
                 },
             })
         }
