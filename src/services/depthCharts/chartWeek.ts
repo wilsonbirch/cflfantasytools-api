@@ -487,3 +487,44 @@ export function firstSeenWeek(
     const current = ordered.find((g) => g.status !== 'complete') ?? ordered.at(-1)
     return { season: info.season, week: current?.week ?? info.week }
 }
+
+// --- when a chart was published ---------------------------------------------
+// publishedAt is when the scraper first saw a chart. For a chart caught late,
+// that is wrong by weeks: the November 2026 backfill stamped Sept–Oct charts
+// 2026-11-08/09, so gameAlignments' window before kickoff never found them and
+// the Grey Cup's window found all of them. A chart is posted before its game,
+// so one seen after its game is dated by the game instead.
+
+/**
+ * The Eastern calendar day of the game a chart is for: its printed date, else
+ * the club's own fixture in the week it names ("Week 14"). Null when it gives
+ * neither, or is a preseason chart without a date. PURE.
+ */
+export function chartGameDay(
+    input: ChartInput,
+    schedule: ChartSchedule,
+): { day: number; how: string } | null {
+    const windows = weekWindows(schedule)
+    const date = readChartSignals(input, seasonSpan(windows, input.year)).date
+    if (date) return { day: date.day, how: `printed "${date.text}" (${date.from})` }
+    const derived = deriveChartWeek(input, schedule)
+    if (!derived || derived.season === 'pre') return null
+    const m = schedule.matches.find(
+        (m) => m.week === derived.week && (m.home === input.team || m.away === input.team),
+    )
+    return m ? { day: easternDay(m.date), how: `week ${derived.week}: ${describeMatch(m)}` } : null
+}
+
+/**
+ * When a chart was published: `seenAt`, unless that is after noon UTC the day
+ * after its game — then it was caught late, and is dated 00:00 UTC on its game
+ * day (the evening before, Eastern: when clubs post), as importLegacyCharts
+ * does. Noon UTC is after every kickoff (the latest is ~02:30 UTC) and before
+ * kickoff + 24h, where gameAlignments stops looking (the earliest is ~17:00
+ * UTC), so a chart is either attached as seen or re-dated. PURE.
+ */
+export function chartPublishedAt(seenAt: Date, gameDay: number | null): Date {
+    if (gameDay === null) return seenAt
+    const day = new Date(gameDay * DAY_MS)
+    return seenAt.getTime() > day.getTime() + 1.5 * DAY_MS ? day : seenAt
+}
