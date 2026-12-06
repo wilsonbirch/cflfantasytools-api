@@ -233,16 +233,48 @@ describe('chart-alert handler', () => {
         await tickOnce(JOB_HANDLERS)
         const row = await db.job.findUniqueOrThrow({ where: { id: job.id } })
         expect(row).toMatchObject({ status: 'FAILED', attempts: 1 })
-        expect(row.error).toMatch(/^permanent \(not retried\): 1 of 1 sends failed/)
+        expect(row.error).toMatch(/^permanent \(not retried\): 1 alert email\(s\) failed for good/)
     })
 
-    it('a 5xx from Resend takes the retry ladder', async () => {
-        stubFetch(() => new Response('{"message":"internal"}', { status: 500 }))
+    it('a 5xx from Resend takes the retry ladder, and the retry sends the alert', async () => {
+        let fail = true
+        const fn = stubFetch(() =>
+            fail
+                ? new Response('{"message":"internal"}', { status: 500 })
+                : new Response('{"data":[{"id":"re_1"}]}', { status: 200 }),
+        )
         const job = await alertJob(202)
         await tickOnce(JOB_HANDLERS)
         const row = await db.job.findUniqueOrThrow({ where: { id: job.id } })
         expect(row).toMatchObject({ status: 'PENDING', attempts: 1 })
-        expect(row.error).toBe('1 of 1 sends failed')
+        expect(row.error).toBe('1 of 1 sends failed; retrying')
+
+        fail = false
+        await db.job.update({ where: { id: job.id }, data: { runAt: new Date() } })
+        await tickOnce(JOB_HANDLERS)
+        expect(await db.job.findUniqueOrThrow({ where: { id: job.id } })).toMatchObject({
+            status: 'SUCCEEDED',
+        })
+        expect(fn).toHaveBeenCalledTimes(2)
+        expect(await db.emailDelivery.findFirstOrThrow()).toMatchObject({
+            status: 'SENT',
+            resendId: 're_1',
+        })
+    })
+
+    it('a 5xx on every attempt ends with the job FAILED, not SUCCEEDED', async () => {
+        stubFetch(() => new Response('{"message":"internal"}', { status: 500 }))
+        const job = await alertJob(203)
+        for (let i = 0; i < 5; i += 1) {
+            await db.job.update({ where: { id: job.id }, data: { runAt: new Date() } })
+            await tickOnce(JOB_HANDLERS)
+        }
+        const row = await db.job.findUniqueOrThrow({ where: { id: job.id } })
+        expect(row).toMatchObject({ status: 'FAILED', attempts: 5 })
+        expect(await db.emailDelivery.findFirstOrThrow()).toMatchObject({
+            status: 'FAILED',
+            attempts: 5,
+        })
     })
 })
 
