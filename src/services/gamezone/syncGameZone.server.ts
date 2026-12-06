@@ -1,6 +1,7 @@
 import { db } from '~/lib/db.server'
+import { PermanentError } from '~/lib/jobErrors.server'
 import { logger } from '~/lib/logger.server'
-import { fetchFeed } from './fetchFeed.server'
+import { fetchFeed, type FeedFetchResult } from './fetchFeed.server'
 import { mapPosition, type FeedGameweek, type FeedPlayer, type Squad } from './feeds'
 
 const fileName = 'services/gamezone/syncGameZone'
@@ -201,6 +202,10 @@ async function syncPoints(items: FeedPlayer[]): Promise<number> {
  *
  * Each feed is independent: one failing or arriving malformed does not stop the
  * others, and an INVALID or UNCHANGED result leaves existing rows untouched.
+ * Squads or gameweeks failing is a warning. ALL feeds failing, or the players
+ * feed failing, throws, so the job fails (and retries) instead of recording a
+ * success: players carries the perishable salary history. The other feeds are
+ * synced first, and a retry re-syncs them harmlessly.
  */
 export async function syncGameZone(year: number): Promise<SyncSummary> {
     const summary: SyncSummary = {
@@ -212,22 +217,44 @@ export async function syncGameZone(year: number): Promise<SyncSummary> {
         skipped: [],
     }
 
+    const failures: string[] = []
+    let allPermanent = true
+    const note = (source: string, r: Exclude<FeedFetchResult<unknown>, { status: 'OK' }>) => {
+        summary.skipped.push(`${source}:${r.status}`)
+        if (r.status === 'UNCHANGED') return
+        failures.push(`${source}: ${r.error}`)
+        allPermanent &&= r.status === 'FETCH_FAILED' && r.permanent
+    }
+
     const squads = await fetchFeed('squads')
     if (squads.status === 'OK') summary.squads = await syncSquads(squads.items as Squad[])
-    else summary.skipped.push(`squads:${squads.status}`)
+    else note('squads', squads)
 
     const gameweeks = await fetchFeed('gameweeks')
     if (gameweeks.status === 'OK') {
         const r = await syncGameweeks(gameweeks.items as FeedGameweek[], year)
         summary.gameweeks = r.gameweeks
         summary.matches = r.matches
-    } else summary.skipped.push(`gameweeks:${gameweeks.status}`)
+    } else note('gameweeks', gameweeks)
 
     const players = await fetchFeed('players')
     if (players.status === 'OK') {
         summary.players = await syncPlayers(players.items as FeedPlayer[], year)
         summary.points = await syncPoints(players.items as FeedPlayer[])
-    } else summary.skipped.push(`players:${players.status}`)
+    } else note('players', players)
+
+    // All three feeds failed: nothing was captured.
+    if (failures.length === 3) {
+        const message = `every Game Zone feed failed — ${failures.join('; ')}`
+        throw allPermanent ? new PermanentError(message) : new Error(message)
+    }
+    if (players.status === 'FETCH_FAILED' || players.status === 'INVALID') {
+        const message = `Game Zone players feed failed — ${failures.join('; ')}`
+        throw players.status === 'FETCH_FAILED' && players.permanent
+            ? new PermanentError(message)
+            : new Error(message)
+    }
+    if (failures.length) logger.warn(fileName, `some feeds failed — ${failures.join('; ')}`)
 
     logger.info(
         fileName,

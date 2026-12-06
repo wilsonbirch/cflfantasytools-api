@@ -14,6 +14,9 @@ export type JobHealth = {
     lastSuccessAt: Date | null
     ageMs: number | null
     expectedEveryMs: number
+    // The newest finished job of this kind FAILED (retries exhausted, or a
+    // permanent error). A young older success must not hide it.
+    lastRunFailed: boolean
     isStale: boolean
 }
 
@@ -39,6 +42,16 @@ export async function jobStaleness(
             orderBy: { finishedAt: 'desc' },
             select: { finishedAt: true },
         })
+        const newest = await db.job.findFirst({
+            where: {
+                kind: rule.kind,
+                status: { in: ['SUCCEEDED', 'FAILED'] },
+                finishedAt: { not: null },
+            },
+            orderBy: { finishedAt: 'desc' },
+            select: { status: true },
+        })
+        const lastRunFailed = newest?.status === 'FAILED'
         const lastSuccessAt = last?.finishedAt ?? null
         const ageMs = lastSuccessAt ? now.getTime() - lastSuccessAt.getTime() : null
         const expectedEveryMs = expectedInterval(rule)
@@ -47,9 +60,12 @@ export async function jobStaleness(
             lastSuccessAt,
             ageMs,
             expectedEveryMs,
+            lastRunFailed,
             // Never having succeeded counts as stale — a job that has never run
-            // is the exact condition worth shouting about on a fresh deploy.
-            isStale: ageMs === null || ageMs > expectedEveryMs * STALENESS_FACTOR,
+            // is the exact condition worth shouting about on a fresh deploy. So
+            // does a newest run that FAILED: otherwise a failed-for-good daily
+            // job reads fresh for up to a day on its previous success.
+            isStale: lastRunFailed || ageMs === null || ageMs > expectedEveryMs * STALENESS_FACTOR,
         })
     }
     return health

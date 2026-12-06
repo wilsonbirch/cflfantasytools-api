@@ -276,8 +276,13 @@ type Job {
 type JobHealth {
   ageMinutes: Int
   expectedEveryMinutes: Int!
+
+  """No success within twice the interval, or the newest run failed."""
   isStale: Boolean!
   kind: String!
+
+  """The newest finished job of this kind failed."""
+  lastRunFailed: Boolean!
   lastSuccessAt: DateTime
 }
 
