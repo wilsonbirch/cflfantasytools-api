@@ -213,10 +213,9 @@ describe('syncGameZone', () => {
 
         // A truncated or reshaped feed must never be able to delete the dimension.
         vi.stubGlobal('fetch', stubFetch({ squads: [], gameweeks: [], players: [{ bogus: true }] }))
-        const summary = await syncGameZone(2026)
+        await expect(syncGameZone(2026)).rejects.toThrow(/players: /)
         vi.unstubAllGlobals()
 
-        expect(summary.skipped).toContain('players:INVALID')
         expect(await db.player.count()).toBe(before)
     })
 
@@ -263,6 +262,65 @@ describe('syncGameZone', () => {
         expect(warn).toHaveBeenCalledWith(
             'services/gamezone/syncGameZone',
             expect.stringMatching(/some feeds failed — squads: HTTP 403.*gameweeks: HTTP 500/),
+        )
+        warn.mockRestore()
+    })
+
+    it('fails the job, retryably, when the players feed alone fails', async () => {
+        await seedTeams()
+        vi.stubGlobal(
+            'fetch',
+            stubFetch({ squads: SQUADS, gameweeks: GAMEWEEKS }, { players: 503 }),
+        )
+        const err = await syncGameZone(2026).catch((e: unknown) => e)
+        vi.unstubAllGlobals()
+
+        // Players carries the perishable salary history: losing it is a failure.
+        expect((err as Error).message).toMatch(/players feed failed — players: HTTP 503/)
+        expect(isPermanentError(err)).toBe(false)
+        // The other feeds were still synced before the throw.
+        const ott = await db.team.findUniqueOrThrow({ where: { abbreviation: 'OTT' } })
+        expect(ott.gameZoneSquadId).toBe(1)
+        expect(await db.match.count()).toBe(1)
+    })
+
+    it('fails the job for good when the players feed alone answers 404', async () => {
+        vi.stubGlobal(
+            'fetch',
+            stubFetch({ squads: SQUADS, gameweeks: GAMEWEEKS }, { players: 404 }),
+        )
+        const err = await syncGameZone(2026).catch((e: unknown) => e)
+        vi.unstubAllGlobals()
+        expect((err as Error).message).toMatch(/players feed failed/)
+        expect(isPermanentError(err)).toBe(true)
+    })
+
+    it('fails the job, retryably, when the players feed alone is malformed', async () => {
+        vi.stubGlobal(
+            'fetch',
+            stubFetch({ squads: SQUADS, gameweeks: GAMEWEEKS, players: [{ bogus: true }] }),
+        )
+        const err = await syncGameZone(2026).catch((e: unknown) => e)
+        vi.unstubAllGlobals()
+        expect((err as Error).message).toMatch(/players feed failed — players: /)
+        expect(isPermanentError(err)).toBe(false)
+    })
+
+    it('succeeds with a warning when only the squads feed fails', async () => {
+        await seedTeams()
+        const warn = vi.spyOn(logger, 'warn')
+        vi.stubGlobal(
+            'fetch',
+            stubFetch({ gameweeks: GAMEWEEKS, players: PLAYERS }, { squads: 404 }),
+        )
+        const summary = await syncGameZone(2026)
+        vi.unstubAllGlobals()
+
+        expect(summary.players).toBe(1)
+        expect(summary.skipped).toEqual(['squads:FETCH_FAILED'])
+        expect(warn).toHaveBeenCalledWith(
+            'services/gamezone/syncGameZone',
+            expect.stringMatching(/some feeds failed — squads: HTTP 404/),
         )
         warn.mockRestore()
     })

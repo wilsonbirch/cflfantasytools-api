@@ -202,8 +202,10 @@ async function syncPoints(items: FeedPlayer[]): Promise<number> {
  *
  * Each feed is independent: one failing or arriving malformed does not stop the
  * others, and an INVALID or UNCHANGED result leaves existing rows untouched.
- * Some feeds failing is a warning; ALL of them failing throws, so the job fails
- * (and retries) instead of recording a success that captured nothing.
+ * Squads or gameweeks failing is a warning. ALL feeds failing, or the players
+ * feed failing, throws, so the job fails (and retries) instead of recording a
+ * success: players carries the perishable salary history. The other feeds are
+ * synced first, and a retry re-syncs them harmlessly.
  */
 export async function syncGameZone(year: number): Promise<SyncSummary> {
     const summary: SyncSummary = {
@@ -245,6 +247,12 @@ export async function syncGameZone(year: number): Promise<SyncSummary> {
     if (failures.length === 3) {
         const message = `every Game Zone feed failed — ${failures.join('; ')}`
         throw allPermanent ? new PermanentError(message) : new Error(message)
+    }
+    if (players.status === 'FETCH_FAILED' || players.status === 'INVALID') {
+        const message = `Game Zone players feed failed — ${failures.join('; ')}`
+        throw players.status === 'FETCH_FAILED' && players.permanent
+            ? new PermanentError(message)
+            : new Error(message)
     }
     if (failures.length) logger.warn(fileName, `some feeds failed — ${failures.join('; ')}`)
 
