@@ -7,7 +7,7 @@ import {
     signAccessToken,
 } from '~/lib/auth.server'
 import { db } from '~/lib/db.server'
-import type { Account } from '~/generated/prisma/client'
+import type { Account, Prisma } from '~/generated/prisma/client'
 
 export type IssuedTokens = { accessToken: string; accessTokenExpiresAt: Date; refreshToken: string }
 
@@ -20,9 +20,10 @@ const invalidRefresh = (): GraphQLError =>
 export async function issueSession(
     account: Account,
     rotatedFromId?: number,
+    client: Prisma.TransactionClient = db,
 ): Promise<IssuedTokens> {
     const refreshToken = generateRefreshToken()
-    const session = await db.session.create({
+    const session = await client.session.create({
         data: {
             accountId: account.id,
             tokenHash: hashRefreshToken(refreshToken),
@@ -81,17 +82,21 @@ export async function rotateSession(
     }
     if (session.expiresAt.getTime() <= Date.now()) throw invalidRefresh()
 
-    // Guarded on revokedAt so two concurrent refreshes with the same token
-    // cannot both win: the loser sees count 0 and is treated as a reuse.
-    const { count } = await db.session.updateMany({
-        where: { id: session.id, revokedAt: null },
-        data: { revokedAt: new Date(), lastUsedAt: new Date() },
+    // Spend and successor commit together, so a failure while minting the new
+    // pair leaves the old token usable. The update is guarded on revokedAt so
+    // two concurrent refreshes with the same token cannot both win: the loser
+    // blocks on the row lock, then sees count 0 and is treated as a reuse.
+    const tokens = await db.$transaction(async (tx) => {
+        const { count } = await tx.session.updateMany({
+            where: { id: session.id, revokedAt: null },
+            data: { revokedAt: new Date(), lastUsedAt: new Date() },
+        })
+        return count === 1 ? issueSession(session.Account, session.id, tx) : null
     })
-    if (count !== 1) {
+    if (!tokens) {
         await revokeFamily(session.id)
         throw invalidRefresh()
     }
-    const tokens = await issueSession(session.Account, session.id)
     return { ...tokens, account: session.Account }
 }
 
