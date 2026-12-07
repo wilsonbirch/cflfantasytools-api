@@ -282,9 +282,38 @@ export function pointsForPlay(
         if (type === 'TwoPoints') return 2
         return null
     }
+    if (description.includes('SAFETY TOUCH')) return safetyPoints(description, ownTeam)
     if (goalLine === null) return null
     if (subType === 'Penalty') return /nullified|NO PLAY/.test(description) ? null : six
     return ownTeam === undefined ? -6 : six
+}
+
+/** `to the HAM00`, `at MTL-01`: a spot on or behind a goal line, and whose. */
+const END_ZONE_SPOT = /(?:to the|at) ([A-Za-z]{2,})(?:00|-\d+)\b/g
+
+/**
+ * A safety touch: two points to the side that did NOT concede it, in every era.
+ * The feed gives it no subtype and `isScoring` false (12 rows in 2023/24, each
+ * game 2 short of its final without it), so it is read from the text.
+ *
+ * The text names the scorer before `SAFETY TOUCH`: a club ("Winnipeg Blue
+ * Bombers SAFETY TOUCH") or the tackler ("#95 S.Acheampong SAFETY TOUCH"), and
+ * then the last end-zone spot says whose end zone it was. The play's team is
+ * usually the side that conceded, but not always: a missed field goal run out
+ * of the end zone and tackled there is the kicking side's two (10798016).
+ *
+ * `NO PLAY` does not wipe it: an offensive foul in its own end zone IS the
+ * safety (10798043, 9889345 reach their finals only with it). Only an explicit
+ * "nullified" does, as with a single.
+ */
+function safetyPoints(description: string, ownTeam?: TeamIdentity): number | null {
+    if (/nullified/.test(description)) return null
+    if (ownTeam === undefined) return -2
+    const before = description.slice(0, description.indexOf('SAFETY TOUCH'))
+    if (before.trimEnd().toUpperCase().endsWith(ownTeam.name.toUpperCase())) return 2
+    const spots = [...before.matchAll(END_ZONE_SPOT)]
+    const last = spots[spots.length - 1]
+    return last && !isOwnGoalLine(last[1], ownTeam) ? 2 : -2
 }
 
 /** Detached so the penalty branch stays readable; `NO PLAY` wipes the snap. */
@@ -383,6 +412,8 @@ export function parseDescription(
         }
     }
 
+    const points = pointsForPlay(type, subType, description, ownTeam)
+
     return {
         formation: first(description, FORMATION),
         passer: isPass || type === 'Sack' ? leadPlayer : null,
@@ -428,11 +459,13 @@ export function parseDescription(
         isTurnover:
             subType === 'Interception' || /TURNOVER ON DOWNS/i.test(description) || fumbleTurnover,
         fumbleLostBy,
-        isNoPlay: penalty.isNoPlay,
+        // A safety the flag gave (holding in the end zone, "... NO PLAY") still
+        // happened: it must reach the box score and EPA, which skip no-plays.
+        isNoPlay: penalty.isNoPlay && !(points !== null && description.includes('SAFETY TOUCH')),
         penaltyTeam: penalty.team,
         penaltyName: penalty.name,
         penaltyYards: penalty.yards,
-        points: pointsForPlay(type, subType, description, ownTeam),
+        points,
     }
 }
 

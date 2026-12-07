@@ -1,5 +1,5 @@
 {
-    "_comment": "Real rows from the 2023 legacy payloads (3DF Game.response, Genius widget shape), chronological. See test/unit/legacyRepair.test.ts.",
+    "_comment": "Real rows from the 2023/24 legacy payloads (3DF Game.response, Genius widget shape), chronological. See test/unit/legacyRepair.test.ts.",
     "ghostRunWrongTeam_9889304": [
         {
             "id": "2-1",
@@ -2963,6 +2963,36 @@
             "description": "#24 C.Grace punt 43 yards to the WPG04 #29 G.McCrae return 4 yards to the WPG08 (#43 C.Moore)",
             "phaseQualifier": "4",
             "playStartPosition": "3rd & 7 at WPG 47"
+        }
+    ],
+    "penaltySingle_9889333": [
+        {
+            "id": "11-4",
+            "type": "Punt",
+            "clock": "08:04",
+            "phase": "Regular",
+            "teamId": "114347",
+            "subType": "Penalty",
+            "isScoring": false,
+            "timestamp": 1693871872777,
+            "description": "#9 J.Julien punt 76 yards to the CGY-20, out of bounds at CGY-20 SINGLE, clock 07:54 PENALTY CGY Unnecessary roughness (#2 J.Moxey) 15 yards from CGY-20 to CGY25",
+            "phaseQualifier": "2",
+            "playStartPosition": "3rd & 6 at EDM 54"
+        }
+    ],
+    "penaltySingleNullified_10798055": [
+        {
+            "id": "22-7",
+            "type": "Punt",
+            "clock": "10:14",
+            "phase": "Regular",
+            "teamId": "114347",
+            "subType": "Penalty",
+            "isScoring": false,
+            "timestamp": 1723425498545,
+            "description": "#9 J.Julien punt 76 yards to the BC-18, out of bounds at BC-18 SINGLE nullified by penalty, clock 10:06 PENALTY BC Contacting the Kicker (#79 J.Falaniko) 10 yards from EDM52 to BC48, 1ST DOWN. NO PLAY",
+            "phaseQualifier": "4",
+            "playStartPosition": "3rd & 8 at EDM 52"
         }
     ]
 }

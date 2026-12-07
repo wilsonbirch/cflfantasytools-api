@@ -6,6 +6,7 @@ import {
     pointsForPlay,
     yardsFromOwnGoal,
 } from '~/services/pbp/parseDescription'
+import { driveOutcome } from '~/services/pbp/drives'
 
 // Every description below is VERBATIM from the live BetGenius widget — 5,912
 // plays across 40 fixtures of the 2026 season. Nothing here is invented, because
@@ -83,6 +84,90 @@ describe('pointsForPlay', () => {
         expect(pointsForPlay('TwoPoints', 'Failed')).toBeNull()
         expect(pointsForPlay('Run', null)).toBeNull()
         expect(pointsForPlay('Pass', 'CompletePass')).toBeNull()
+    })
+})
+
+describe('pointsForPlay — safeties', () => {
+    // Real rows: the feed gives a safety no subtype and isScoring false.
+    const HAM = { abbreviation: 'HAM', name: 'Hamilton Tiger-Cats' }
+    const WPG = { abbreviation: 'WPG', name: 'Winnipeg Blue Bombers' }
+    const MTL = { abbreviation: 'MTL', name: 'Montreal Alouettes' }
+    const BC = { abbreviation: 'BC', name: 'BC Lions' }
+    // WPG–HAM 2023 (9889284), the row stamped with Hamilton.
+    const kneel =
+        'Kneel down  at HAM00 for loss of 8 yards. Winnipeg Blue Bombers SAFETY TOUCH, clock 00:50'
+    // WPG–MTL 2026 (13419725): the tackler is named, not the club.
+    const sack =
+        'Shotgun #8 Z.Collaros sacked for loss of 5 yards to the WPG00 (#50 D.Roberson). ' +
+        '#50 D.Roberson SAFETY TOUCH, clock 05:10'
+    // WPG at MTL 2024 (10798016), stamped with Winnipeg, the KICKING side.
+    const missedFieldGoal =
+        '#14 S.Castillo field goal attempt from 38 yards NO GOOD (H: #18 J.Sheahan, LS: #40 ' +
+        'M.Benson), clock 00:06 recovered by MTL #89 J.Letcher Jr. at MTL-11 #89 J.Letcher Jr. ' +
+        'return 10 yards to the MTL-01 (#40 M.Benson). #40 M.Benson SAFETY TOUCH, clock 00:06'
+    // BC at CGY 2024 (10798043): holding in its own end zone. NO PLAY, yet two
+    // points: the game reaches its final only with them.
+    const holding =
+        'Shotgun #3 V.Adams Jr. pass incomplete deep left to #18 J.McInnis thrown to BC28. ' +
+        'Calgary Stampeders SAFETY TOUCH, clock 14:47 PENALTY BC Holding, offence (#62 ' +
+        'T.Packer). NO PLAY'
+
+    it('scores two against the side that conceded it', () => {
+        expect(pointsForPlay('Kneel', null, kneel, HAM)).toBe(-2)
+        expect(pointsForPlay('Sack', null, sack, WPG)).toBe(-2)
+        expect(pointsForPlay('Pass', 'Penalty', holding, BC)).toBe(-2)
+    })
+
+    it('scores two for the row team when it is the side that scored it', () => {
+        expect(pointsForPlay('Kneel', null, kneel, WPG)).toBe(2)
+        expect(pointsForPlay('FieldGoal', 'Failed', missedFieldGoal, WPG)).toBe(2)
+        expect(pointsForPlay('FieldGoal', 'Failed', missedFieldGoal, MTL)).toBe(-2)
+    })
+
+    it('keeps a safety the flag gave as a play, so the box score and EPA see it', () => {
+        const parsed = parseDescription(holding, 'Pass', 'Penalty', 110, BC)
+        expect(parsed.points).toBe(-2)
+        expect(parsed.isNoPlay).toBe(false)
+    })
+
+    it('scores nothing when the text nullifies the safety', () => {
+        // Made up: no corpus row has it. Mirrors "SINGLE nullified by penalty".
+        const nullified =
+            'Shotgun #3 V.Adams Jr. pass incomplete deep left to #18 J.McInnis thrown to BC28. ' +
+            'Calgary Stampeders SAFETY TOUCH nullified by penalty, clock 14:47 PENALTY CGY ' +
+            'Offside (#99 J.Doe) 5 yards from BC01 to BC06. NO PLAY'
+        expect(pointsForPlay('Pass', 'Penalty', nullified, BC)).toBeNull()
+        expect(parseDescription(nullified, 'Pass', 'Penalty', 110, BC).isNoPlay).toBe(true)
+    })
+
+    it('takes the row team as the side that conceded when there is no team to compare', () => {
+        expect(pointsForPlay('Sack', null, sack)).toBe(-2)
+    })
+
+    it('signs a drive that conceded a safety negative', () => {
+        const drive = {
+            number: 18,
+            geniusTeamId: '83579',
+            startQuarter: 4,
+            half: 'H2',
+            plays: [
+                {
+                    id: '18-3',
+                    teamId: '83579',
+                    type: 'Kneel',
+                    subType: null,
+                    description: kneel,
+                    clock: '',
+                    timestamp: 1686361775105,
+                    phase: 'Regular',
+                    phaseQualifier: '4',
+                    isScoring: false,
+                    playStartPosition: '3rd & 3 at HAM 8',
+                },
+            ],
+        }
+        const teams = new Map([['83579', HAM]])
+        expect(driveOutcome(drive, (id) => teams.get(id))).toEqual({ points: -2, isScoring: true })
     })
 })
 
