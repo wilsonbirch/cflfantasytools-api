@@ -101,12 +101,17 @@ updates:
           # graphql group above bumps them together in one PR.
           - dependency-name: 'graphql'
             update-types: ['version-update:semver-major']
-          # typescript 7 is the native compiler rewrite: the classic
-          # `require('typescript')` Compiler API that @pothos/plugin-prisma's
-          # generator calls is gone, and typescript-eslint hard-caps its peer
-          # range below it. Hold until both ship TS7 support.
+          # `typescript` is an alias for TS 6 (@typescript/typescript6), and tsc
+          # itself is TS 7, from the @typescript/native alias. The TS 6 half
+          # stays for typescript-eslint, which loads the compiler API that TS 7
+          # dropped (8.77.0 still peers on typescript <6.1.0; watch
+          # typescript-eslint/typescript-eslint#13457). Drop the alias once it
+          # works without it.
           - dependency-name: 'typescript'
             update-types: ['version-update:semver-major']
+          # Dependabot skips npm: aliases (dependabot-core#15847), so bump
+          # `typescript` and `@typescript/native` by hand, patches included. A
+          # TS 7 minor can add type errors (7.1 did).
           # Prisma 7 is driver-adapter based and exposes no DMMF, which
           # builder.ts and the schema are written against. A major is a
           # migration, not an upgrade.
